@@ -6,15 +6,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 
 use crate::config::{
     CanonicalZone, DetectorConfig, RawNode, Settings, expand_source, load_nodes, normalize_zones,
     save_zones_entry,
 };
-use crate::detector::{PreparedInput, RtdetrDetector, postprocess_raw, prepare_input};
+use crate::detector::{PreparedInput, RtdetrDetector, postprocess_raw, prepare_input_into};
 use crate::renderer::{RenderExtras, render_and_encode_jpeg_with_extras};
-use crate::state::{AppState, WorkerControlEvent};
+use crate::state::{AppState, StopSignal, WorkerControlEvent};
 use crate::stats::{
     BucketCounts, ClassCounts, DailyStatsDoc, NodeStatsDoc, hour_wib, now_wib, slot_wib, today_wib,
 };
@@ -190,6 +190,7 @@ struct BatchQueueState {
 /// within `batch_window_ms` so TensorRT / CUDA amortize per-launch overhead.
 struct BatchInferenceCoordinator {
     queue: Arc<(Mutex<BatchQueueState>, Condvar)>,
+    buf_pool: Arc<Mutex<Vec<Vec<f32>>>>,
     input_name: String,
     input_is_f16: bool,
     imgsz: u32,
@@ -250,6 +251,8 @@ impl BatchInferenceCoordinator {
             Condvar::new(),
         ));
 
+        let buf_pool: Arc<Mutex<Vec<Vec<f32>>>> = Arc::new(Mutex::new(Vec::with_capacity(max_batch * 2)));
+        let pool_bg = buf_pool.clone();
         let q_bg = queue.clone();
         let st_tel = state;
         if let Err(e) = std::thread::Builder::new()
@@ -298,7 +301,15 @@ impl BatchInferenceCoordinator {
                         batch.into_iter().map(|r| (r.prep, r.tx)).unzip();
                     let batch_count = preps.len() as u64;
                     let t_inf = Instant::now();
-                    match detector.run_batch_raw(preps) {
+                    let infer_res = detector.run_batch_raw_slice(&preps);
+                    if let Ok(mut pool) = pool_bg.lock() {
+                        for p in preps {
+                            if pool.len() < 8 {
+                                pool.push(p.nchw_f32);
+                            }
+                        }
+                    }
+                    match infer_res {
                         Ok(outs) => {
                             let ms_tenths = (t_inf.elapsed().as_secs_f64() * 10000.0).round() as u64;
                             let tel = &st_tel.inner.telemetry;
@@ -335,11 +346,20 @@ impl BatchInferenceCoordinator {
 
         Arc::new(Self {
             queue,
+            buf_pool,
             input_name,
             input_is_f16,
             imgsz,
             cfg,
         })
+    }
+
+    fn take_buf(&self) -> Vec<f32> {
+        self.buf_pool
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .unwrap_or_default()
     }
 
     fn infer_blocking(&self, prep: PreparedInput) -> Result<(Vec<f32>, Vec<usize>), String> {
@@ -395,10 +415,14 @@ pub fn start_node_workers(state: AppState, settings: Settings) {
     });
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<WorkerControlEvent>();
-    let mut worker_stops: HashMap<String, Arc<Notify>> = HashMap::new();
+    let mut worker_stops: HashMap<String, Arc<StopSignal>> = HashMap::new();
 
     for node in nodes {
-        let stop = Arc::new(Notify::new());
+        if !node.enabled {
+            tracing::info!("[{}] Skipping inactive node on startup", node.id);
+            continue;
+        }
+        let stop = Arc::new(StopSignal::new());
         worker_stops.insert(node.id.clone(), stop.clone());
         let st = state.clone();
         let cfg = settings.clone();
@@ -419,10 +443,13 @@ pub fn start_node_workers(state: AppState, settings: Settings) {
                     match ev {
                         WorkerControlEvent::StartOrRestart(node) => {
                             if let Some(old_stop) = worker_stops.remove(&node.id) {
-                                old_stop.notify_waiters();
+                                old_stop.cancel();
                                 tokio::time::sleep(Duration::from_millis(80)).await;
                             }
-                            let stop = Arc::new(Notify::new());
+                            if !node.enabled {
+                                continue;
+                            }
+                            let stop = Arc::new(StopSignal::new());
                             worker_stops.insert(node.id.clone(), stop.clone());
                             let st = st_mgr.clone();
                             let cfg = cfg_mgr.clone();
@@ -433,14 +460,14 @@ pub fn start_node_workers(state: AppState, settings: Settings) {
                         }
                         WorkerControlEvent::Stop(nid) => {
                             if let Some(old_stop) = worker_stops.remove(&nid) {
-                                old_stop.notify_waiters();
+                                old_stop.cancel();
                             }
                         }
                     }
                 }
                 _ = st_mgr.inner.shutdown_notify.notified() => {
                     for (_, stop) in worker_stops.drain() {
-                        stop.notify_waiters();
+                        stop.cancel();
                     }
                     break;
                 }
@@ -596,7 +623,7 @@ async fn run_node_worker(
     coordinator: Arc<BatchInferenceCoordinator>,
     settings: Settings,
     node: RawNode,
-    node_stop: Arc<Notify>,
+    node_stop: Arc<StopSignal>,
 ) {
     let _active_guard = ActiveWorkerGuard::enter(state.clone());
     let node_id = node.id.clone();
@@ -696,15 +723,15 @@ async fn run_node_worker(
         (st.motor, st.mobil, st.truk, st.by_direction.clone())
     };
 
-    let input_name = coordinator.input_name.clone();
+    let input_name: Arc<str> = Arc::from(coordinator.input_name.as_str());
     let input_is_f16 = coordinator.input_is_f16;
     let imgsz = coordinator.imgsz;
-    let det_cfg = coordinator.cfg.clone();
+    let det_cfg = Arc::new(coordinator.cfg.clone());
 
     let render_busy = Arc::new(AtomicBool::new(false));
     let mut fps_ema = 0.0f64;
     let mut last_tick = Instant::now();
-    let mut current_zones = zones;
+    let mut current_zones = Arc::new(zones);
     let mut show_diagnostics = settings.ui.show_diagnostics
         || std::env::var("ATCS_DIAGNOSTICS")
             .ok()
@@ -722,6 +749,9 @@ async fn run_node_worker(
     let mut counted_buckets: HashMap<i64, (String, String)> = HashMap::new();
 
     loop {
+        if node_stop.is_cancelled() {
+            break;
+        }
         for cmd in state.pop_commands(&node_id).await {
             if cmd.as_str() == Some("reset") {
                 counter.reset();
@@ -759,13 +789,14 @@ async fn run_node_worker(
                     && let Ok(nz) = normalize_zones(Some(zv), false, false)
                 {
                     counter.apply_zones(&nz);
-                    current_zones = nz;
+                    current_zones = Arc::new(nz);
                 } else if let Some(pv) = cmd.get("points")
                     && let Some(nz) = resolve_points_update_zone(pv, &current_zones, last_frame_dims)
                 {
                     let _ = save_zones_entry(&state.inner.nodes_path, &node_id, nz.clone());
+                    state.invalidate_nodes_cache();
                     counter.apply_zones(&nz);
-                    current_zones = nz;
+                    current_zones = Arc::new(nz);
                 }
             }
         }
@@ -781,7 +812,7 @@ async fn run_node_worker(
                     _ = streamer.wait_for_frame() => continue,
                     _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
                     _ = state.inner.shutdown_notify.notified() => break,
-                    _ = node_stop.notified() => break,
+                    _ = node_stop.cancelled() => break,
                 }
             }
         };
@@ -801,9 +832,9 @@ async fn run_node_worker(
         };
 
         let coord_clone = coordinator.clone();
-        let zones_clone = current_zones.clone();
-        let det_cfg_clone = det_cfg.clone();
-        let in_name = input_name.clone();
+        let zones_clone = Arc::clone(&current_zones);
+        let det_cfg_clone = Arc::clone(&det_cfg);
+        let in_name = Arc::clone(&input_name);
         let rgb_for_infer = pkt.rgb.clone();
         let w = pkt.width;
         let h = pkt.height;
@@ -813,7 +844,8 @@ async fn run_node_worker(
         let tmhr = node.truck_min_height_ratio;
 
         let dets = tokio::task::spawn_blocking(move || {
-            let prep = prepare_input(&rgb_for_infer, w, h, imgsz, &in_name, input_is_f16).ok()?;
+            let buf = coord_clone.take_buf();
+            let prep = prepare_input_into(&rgb_for_infer, w, h, imgsz, &in_name, input_is_f16, buf).ok()?;
             let (raw_f32, shape) = coord_clone.infer_blocking(prep).ok()?;
             Some(postprocess_raw(
                 &det_cfg_clone,
@@ -834,6 +866,9 @@ async fn run_node_worker(
         .unwrap_or_default();
 
         let tracked = tracker.update(&dets);
+        if node_stop.is_cancelled() {
+            break;
+        }
         let now_sec = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
@@ -847,6 +882,9 @@ async fn run_node_worker(
 
         {
             let mut map = state.inner.nodes_state.write().await;
+            if node_stop.is_cancelled() {
+                break;
+            }
             let st = map.entry(node_id.clone()).or_default();
             st.motor = tot_motor;
             st.mobil = tot_mobil;
@@ -998,6 +1036,7 @@ async fn run_node_worker(
             let st_render = state.clone();
             let nid_render = node_id.clone();
             let busy_flag = render_busy.clone();
+            let stop_render = node_stop.clone();
             tokio::spawn(async move {
                 let _guard = ResetOnDrop(busy_flag);
                 let jpg_opt = tokio::task::spawn_blocking(move || {
@@ -1019,10 +1058,14 @@ async fn run_node_worker(
                 .ok()
                 .flatten();
 
-                if let Some(jpg) = jpg_opt {
+                if let Some(jpg) = jpg_opt
+                    && !stop_render.is_cancelled()
+                {
                     let mut frames = st_render.inner.latest_frames.write().await;
-                    let next_seq = frames.get(&nid_render).map_or(1, |(s, _)| s + 1);
-                    frames.insert(nid_render, (next_seq, Bytes::from(jpg)));
+                    if !stop_render.is_cancelled() {
+                        let next_seq = frames.get(&nid_render).map_or(1, |(s, _)| s + 1);
+                        frames.insert(nid_render, (next_seq, Bytes::from(jpg)));
+                    }
                     drop(frames);
                     st_render.notify_frame();
                 }

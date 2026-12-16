@@ -1,7 +1,7 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -103,6 +103,7 @@ pub struct PublicNodeState {
     pub peak_hour_label: Option<String>,
     pub peak_slot_label: Option<String>,
     pub online: bool,
+    pub enabled: bool,
     pub recording: bool,
     pub diagnostics: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -203,25 +204,47 @@ pub fn build_public_state(
     let nama = reg
         .and_then(|r| r.nama.clone())
         .unwrap_or_else(|| node_id.to_string());
+    let enabled = reg.is_none_or(|r| r.enabled);
+    let (status, effective_stream, effective_stale, effective_online, occ, fps, rec) = if enabled {
+        (
+            if online {
+                status_for(st.occupancy).to_string()
+            } else {
+                "OFFLINE".to_string()
+            },
+            stream_status.to_string(),
+            stale_seconds,
+            online,
+            st.occupancy,
+            (st.fps * 10.0).round() / 10.0,
+            st.recording,
+        )
+    } else {
+        (
+            "NONAKTIF".to_string(),
+            "INACTIVE".to_string(),
+            None,
+            false,
+            0,
+            0.0,
+            false,
+        )
+    };
 
     PublicNodeState {
         nama,
         lat: reg.and_then(|r| r.lat),
         lng: reg.and_then(|r| r.lng),
-        status: if online {
-            status_for(st.occupancy).to_string()
-        } else {
-            "OFFLINE".to_string()
-        },
-        stream_status: stream_status.to_string(),
-        stale_seconds,
+        status,
+        stream_status: effective_stream,
+        stale_seconds: effective_stale,
         motor: st.motor,
         mobil: st.mobil,
         truk: st.truk,
         by_direction: st.by_direction.clone(),
         zones,
-        occupancy: st.occupancy,
-        fps: (st.fps * 10.0).round() / 10.0,
+        occupancy: occ,
+        fps,
         start_time: st.start_time,
         peak_occupancy: st.peak_occupancy,
         hourly_counts: st
@@ -242,8 +265,9 @@ pub fn build_public_state(
         phf: peak.phf,
         peak_hour_label: peak.peak_hour_label,
         peak_slot_label: peak.peak_slot_label,
-        online,
-        recording: st.recording,
+        online: effective_online,
+        enabled,
+        recording: rec,
         diagnostics: st.diagnostics,
         is_historical: None,
     }
@@ -303,9 +327,50 @@ pub fn build_historical_state(
         peak_hour_label: peak.peak_hour_label,
         peak_slot_label: peak.peak_slot_label,
         online: false,
+        enabled: reg.is_none_or(|r| r.enabled),
         recording: false,
         diagnostics: false,
         is_historical: Some(true),
+    }
+}
+
+/// Level-triggered worker cancellation handle so a missed Notify pulse cannot resurrect a stopped worker.
+pub struct StopSignal {
+    stopped: AtomicBool,
+    notify: Notify,
+}
+
+impl Default for StopSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StopSignal {
+    pub fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            let fut = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            fut.await;
+        }
     }
 }
 
@@ -349,6 +414,7 @@ pub struct AppState {
 pub struct AppStateInner {
     pub project_root: PathBuf,
     pub nodes_path: PathBuf,
+    pub nodes_cache: std::sync::Mutex<Option<(Option<SystemTime>, u64, Arc<Vec<RawNode>>)>>,
     pub web_dir: PathBuf,
     pub api_key: Option<String>,
     pub stats_store: DailyStatsStore,
@@ -404,6 +470,7 @@ impl AppState {
             inner: Arc::new(AppStateInner {
                 project_root,
                 nodes_path,
+                nodes_cache: std::sync::Mutex::new(None),
                 web_dir,
                 api_key: api_key.filter(|s| !s.trim().is_empty()),
                 stats_store,
@@ -424,6 +491,30 @@ impl AppState {
                 frame_notify: Arc::new(Notify::new()),
                 shutdown_notify: Arc::new(Notify::new()),
             }),
+        }
+    }
+
+    pub fn load_nodes_cached(&self) -> Arc<Vec<RawNode>> {
+        let meta = std::fs::metadata(&self.inner.nodes_path).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let len = meta.as_ref().map_or(0, |m| m.len());
+        if let Ok(guard) = self.inner.nodes_cache.lock()
+            && let Some((cm, cl, ref arc)) = *guard
+            && cm == mtime
+            && cl == len
+        {
+            return Arc::clone(arc);
+        }
+        let fresh = Arc::new(load_nodes(&self.inner.nodes_path).unwrap_or_default());
+        if let Ok(mut guard) = self.inner.nodes_cache.lock() {
+            *guard = Some((mtime, len, Arc::clone(&fresh)));
+        }
+        fresh
+    }
+
+    pub fn invalidate_nodes_cache(&self) {
+        if let Ok(mut guard) = self.inner.nodes_cache.lock() {
+            *guard = None;
         }
     }
 
@@ -535,9 +626,13 @@ impl AppState {
     pub async fn seed_from_daily_stats(&self) {
         let doc = self.inner.stats_store.load_or_archive_today();
         let reg_nodes = load_nodes(&self.inner.nodes_path).unwrap_or_default();
+        let reg_ids: HashSet<String> = reg_nodes.iter().map(|n| n.id.clone()).collect();
         let mut map = self.inner.nodes_state.write().await;
 
         for (nid, node_doc) in doc.nodes {
+            if !reg_ids.contains(&nid) {
+                continue;
+            }
             map.insert(
                 nid,
                 NodeLiveState {
@@ -557,6 +652,42 @@ impl AppState {
         for rn in reg_nodes {
             map.entry(rn.id).or_default();
         }
+    }
+
+    pub async fn purge_node_runtime(&self, node_id: &str) {
+        self.inner.nodes_state.write().await.remove(node_id);
+        self.inner.latest_frames.write().await.remove(node_id);
+        self.inner.command_queue.write().await.remove(node_id);
+        self.inner.preview_expires.write().await.remove(node_id);
+        if let Ok(mut m) = self.inner.last_traffic_status.lock() {
+            m.remove(node_id);
+        }
+        if let Ok(mut m) = self.inner.last_stream_status.lock() {
+            m.remove(node_id);
+        }
+        if let Ok(mut m) = self.inner.last_alert_at.lock() {
+            m.remove(node_id);
+        }
+        self.notify_frame();
+    }
+
+    pub async fn deactivate_node_runtime(&self, node_id: &str) {
+        self.inner.latest_frames.write().await.remove(node_id);
+        self.inner.preview_expires.write().await.remove(node_id);
+        if let Some(st) = self.inner.nodes_state.write().await.get_mut(node_id) {
+            st.last_seen = None;
+            st.reconnecting = false;
+            st.recording = false;
+            st.occupancy = 0;
+            st.fps = 0.0;
+        }
+        if let Ok(mut m) = self.inner.last_traffic_status.lock() {
+            m.remove(node_id);
+        }
+        if let Ok(mut m) = self.inner.last_stream_status.lock() {
+            m.remove(node_id);
+        }
+        self.notify_frame();
     }
 
     pub async fn touch_preview(&self, node_id: &str, ttl_sec: f64) {
@@ -624,8 +755,9 @@ impl AppState {
 
     pub async fn mark_reconnecting(&self, node_id: &str) {
         let mut map = self.inner.nodes_state.write().await;
-        let st = map.entry(node_id.to_string()).or_default();
-        st.reconnecting = true;
+        if let Some(st) = map.get_mut(node_id) {
+            st.reconnecting = true;
+        }
     }
 
     pub fn notify_frame(&self) {

@@ -443,8 +443,9 @@ def _compute_avg_per_hour(
 
 
 def _public_state(node_id, reg, st, now):
+    enabled = bool(reg.get("enabled", True)) if isinstance(reg, dict) else True
     last_seen = st.get("last_seen", 0.0)
-    online = last_seen > 0 and (now - last_seen) <= STALE_SEC
+    online = enabled and last_seen > 0 and (now - last_seen) <= STALE_SEC
     stream_status, stale_seconds = stream_health(st, now)
     slots = copy.deepcopy(st.get("slot_counts") or {})
     total = int(st["motor"]) + int(st["mobil"]) + int(st["truk"])
@@ -457,9 +458,10 @@ def _public_state(node_id, reg, st, now):
         "nama": reg.get("nama", node_id),
         "lat": reg.get("lat"),
         "lng": reg.get("lng"),
-        "status": st["status"] if online else "OFFLINE",
-        "stream_status": stream_status,
-        "stale_seconds": stale_seconds,
+        "status": ("NONAKTIF" if not enabled else (st["status"] if online else "OFFLINE")),
+        "stream_status": ("INACTIVE" if not enabled else stream_status),
+        "stale_seconds": (None if not enabled else stale_seconds),
+        "enabled": enabled,
         "motor": st["motor"],
         "mobil": st["mobil"],
         "truk": st["truk"],
@@ -566,6 +568,7 @@ def _public_node_config(node: dict) -> dict:
         "scale_near": node.get("scale_near"),
         "truck_min_height_ratio": node.get("truck_min_height_ratio"),
         "allowed_directions": node.get("allowed_directions"),
+        "enabled": bool(node.get("enabled", True)),
         "zones": zones,
     }
 
@@ -600,10 +603,11 @@ def create_node(payload: dict = Body(...)):
         raise HTTPException(status_code=status, detail=msg) from exc
 
     seed_node_data(saved["id"], {})
-    with _lock:
-        on_create = _node_lifecycle_hooks.get("create")
-    if on_create is not None:
-        on_create(_expanded_node_copy(saved))
+    if saved.get("enabled", True) is not False:
+        with _lock:
+            on_create = _node_lifecycle_hooks.get("create")
+        if on_create is not None:
+            on_create(_expanded_node_copy(saved))
     return {"node": _public_node_config(saved)}
 
 
@@ -624,11 +628,54 @@ def update_node(node_id: str, payload: dict = Body(...)):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    with _lock:
-        on_update = _node_lifecycle_hooks.get("update")
-    if on_update is not None:
-        on_update(node_id, _expanded_node_copy(saved), source_changed=source_changed)
+    enabled = saved.get("enabled", True) is not False
+    if enabled:
+        with _lock:
+            on_update = _node_lifecycle_hooks.get("update")
+        if on_update is not None:
+            on_update(node_id, _expanded_node_copy(saved), source_changed=source_changed)
+    else:
+        with _lock:
+            on_delete = _node_lifecycle_hooks.get("delete")
+            st = nodes_state.get(node_id)
+            if st is not None:
+                st["last_seen"] = 0.0
+                st["occupancy"] = 0
+                st["fps"] = 0.0
+            latest_frames.pop(node_id, None)
+        if on_delete is not None:
+            on_delete(node_id)
     return {"node": _public_node_config(saved), "source_changed": source_changed}
+
+
+@app.post("/api/v1/nodes/{node_id}/toggle", dependencies=[Depends(_require_api_key)])
+def toggle_node_enabled(node_id: str, payload: dict | None = Body(default=None)):
+    """Aktifkan/nonaktifkan simpang tanpa menghapus konfigurasi atau hitungan harian."""
+    path = _nodes_path()
+    reg = _registry()
+    current = reg.get(node_id)
+    if current is None:
+        raise HTTPException(status_code=404, detail=f"Node {node_id} not found")
+    requested = payload.get("enabled") if isinstance(payload, dict) else None
+    new_enabled = (not bool(current.get("enabled", True))) if requested is None else bool(requested)
+    saved, _ = update_node_entry(node_id, {"enabled": new_enabled}, path=path)
+    if new_enabled:
+        with _lock:
+            on_update = _node_lifecycle_hooks.get("update")
+        if on_update is not None:
+            on_update(node_id, _expanded_node_copy(saved), source_changed=True)
+    else:
+        with _lock:
+            on_delete = _node_lifecycle_hooks.get("delete")
+            st = nodes_state.get(node_id)
+            if st is not None:
+                st["last_seen"] = 0.0
+                st["occupancy"] = 0
+                st["fps"] = 0.0
+            latest_frames.pop(node_id, None)
+        if on_delete is not None:
+            on_delete(node_id)
+    return {"node": _public_node_config(saved), "enabled": new_enabled}
 
 
 @app.delete("/api/v1/nodes/{node_id}", dependencies=[Depends(_require_api_key)])
@@ -654,6 +701,9 @@ def delete_node(node_id: str):
         _frame_seqs.pop(node_id, None)
         _node_frame_sizes.pop(node_id, None)
         _last_reconnect_mark.pop(node_id, None)
+        store = _stats_store
+    if store is not None:
+        store.remove_node(node_id)
 
     remaining = _registry()
     with _focus_lock:

@@ -2,6 +2,21 @@
 
 Sistem pemantauan dan penghitungan lalu lintas real-time multi-simpang untuk Kabupaten Banyumas dengan mesin inferensi **Native Rust (`atcs-rs`)** serta paritas penuh modul **Python (`main.py`)** dan aplikasi desktop operator.
 
+## Struktur Proyek
+
+Lihat peta modul lengkap di [docs/STRUKTUR_PROYEK.md](docs/STRUKTUR_PROYEK.md) dan panduan operator di [docs/PANDUAN_OPERASIONAL.md](docs/PANDUAN_OPERASIONAL.md).
+
+```text
+Smart-ATCS/
+├── config/          # nodes.yaml (registri simpang & zona) & settings.yaml (FSM, model, persistence)
+├── docs/            # PANDUAN_OPERASIONAL.md, STRUKTUR_PROYEK.md, docs/design/
+├── rust/atcs-rs/    # Mesin utama produksi (Native Rust + WebGIS di rust/atcs-rs/web/)
+├── src/ & main.py   # Mesin Python parity (FastAPI + detector + tracker + zone_store)
+├── scripts/         # Desktop Control Panel (launcher/), manual_counter.py, benchmark_video.py, evaluate_accuracy.py
+├── tests/           # Test suite pytest Python
+└── web/             # Aset frontend untuk backend Python
+```
+
 ## Arsitektur Utama
 
 ```text
@@ -25,12 +40,9 @@ config/nodes.yaml + config/settings.yaml
   - **Stationary Lock** mencegah double count ketika track ID ter-reset saat macet.
   - **Relative-Speed Cabin Suppression** membedakan kabin truk dari mobil yang menyalip/melaju di samping truk.
   - **Cross-Zone Overtake Fallback** merealokasi kendaraan yang menyalip ke lajur/zona berlawanan agar tetap terhitung pada arah geraknya.
-- **Kalibrasi 5 Simpang Banyumas (`config/nodes.yaml`)**:
-  1. `node_01` — Simpang Omnia
-  2. `node_02` — Underpass (`museum BRI` `up` + `Bundaran Stasiun` `down`)
-  3. `node_03` — Simpang Kebon Dalem Timur
-  4. `node_04` — Simpang Sutosoman
-  5. `node_05` — Soekaraja Barat (`Barat` + `Timur`)
+- **Manajemen Node Fleksibel (`config/nodes.yaml`)**:
+  - Konfigurasi aktif saat ini memantau simpang terkalibrasi (termasuk `node_02` Underpass, `node_03` Kebon Dalem Timur, `node_04` Sutosoman, `node_05` Soekaraja Barat) serta mendukung **CRUD live** dari WebGIS.
+  - **Fitur Nonaktifkan Node (`enabled: false`)**: Mematikan worker RTSP/inferensi sementara tanpa menghapus konfigurasi maupun data hitungan harian (`status: NONAKTIF` / `stream_status: INACTIVE`), serta **hapus permanen** yang membersihkan runtime + snapshot hari berjalan tanpa muncul kembali.
 - **WebGIS Liquid Glass & Notifikasi Cerdas**:
   - Peta interaktif Leaflet, CCTV Operations Wall (2×2), Diagnostics HUD, Zone Polygon Editor, dan Spotlight Search (`Ctrl+K` / tombol Search).
   - **MACET-Only Alerts + Cooldown 60 detik**: Notifikasi/toast real-time via SSE hanya dipicu saat status lalu lintas masuk kondisi `MACET` (`occupancy >= 65`), meredam alert `PADAT`/info yang berisik.
@@ -84,7 +96,8 @@ cargo build --release --manifest-path rust/atcs-rs/Cargo.toml
 | `/api/v1/system/telemetry` | `GET` | Engine, `avg_batch_ms`, jumlah worker & preview |
 | `/api/v1/system/shutdown` | `POST` | Graceful shutdown khusus localhost |
 | `/api/v1/nodes` | `GET`/`POST` | Daftar simpang (source ter-redact) / tambah simpang |
-| `/api/v1/nodes/{id}` | `PUT`/`DELETE` | Ubah / hapus simpang |
+| `/api/v1/nodes/{id}` | `PUT`/`DELETE` | Ubah / hapus permanen simpang |
+| `/api/v1/nodes/{id}/toggle` | `POST` | Aktifkan/nonaktifkan simpang tanpa menghapus data |
 | `/api/v1/nodes/{id}/zones` | `PUT`/`POST` | Simpan & terapkan zona poligon live |
 | `/api/v1/traffic-data` | `GET` | Snapshot lalu lintas live (`?date=YYYY-MM-DD` untuk historis) |
 | `/api/v1/history/dates` | `GET` | Daftar tanggal tersimpan (arsip + hari ini) |
@@ -109,6 +122,14 @@ cargo clippy --manifest-path rust/atcs-rs/Cargo.toml --all-targets
 # Uji Python (counter, manual counter, API, kontrol panel)
 .\.venv\Scripts\python.exe -m pytest -q
 ```
+
+### Benchmark Performa Terverifikasi (`node_04.mp4`, 750 frame TensorRT FP16)
+
+| Metrik | Python (`main.py` / FastAPI) | Rust (`atcs-rs` Optimized) | Peningkatan |
+|---|---:|---:|---:|
+| Throughput Video Clip (`batch=1`) | 46.21 FPS | **71.45 FPS** | **+54.6% (1.55×)** |
+| Throughput Video Clip (`batch=4`) | — | **91.99 FPS** | **1.99× vs Python b=1** |
+| Concurrency API `/traffic-data` (20w) | 122.1 req/s | **2,551 req/s** | **20.9× lebih cepat** |
 
 ## Konfigurasi & Rollback Runbook
 

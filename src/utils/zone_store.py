@@ -331,6 +331,8 @@ def create_node_entry(payload: dict, path=None) -> dict:
             if ratio < 0.0:
                 raise ValueError("truck_min_height_ratio must be >= 0")
             entry["truck_min_height_ratio"] = ratio
+        if payload.get("enabled") is False:
+            entry["enabled"] = False
         if payload.get("allowed_directions") is not None:
             dirs = payload["allowed_directions"]
             if not isinstance(dirs, list):
@@ -412,6 +414,12 @@ def update_node_entry(
                 target["allowed_directions"] = list(dirs)
             else:
                 raise ValueError("allowed_directions must be a list")
+        if "enabled" in updates and updates["enabled"] is not None:
+            if bool(updates["enabled"]):
+                target.pop("enabled", None)
+            else:
+                target["enabled"] = False
+
         if "zones" in updates and updates["zones"] is not None:
             target["zones"] = _normalize_zones(updates["zones"])
 

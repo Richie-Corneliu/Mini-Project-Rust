@@ -1,29 +1,4 @@
 nodes:
-- id: node_01
-  nama: Simpang Omnia
-  lat: -7.419797
-  lng: 109.229791
-  source: rtsp://{user}:{pass}@10.26.110.128/h264/ch1/main/av_stream/
-  truck_min_area: 14000.0
-  scale_far: 0.45
-  scale_near: 1.85
-  truck_min_height_ratio: 0.06
-  zones:
-  - color: '#eab308'
-    direction: all
-    id: zone_1
-    name: zone
-    polygon:
-    - - 13
-      - 701
-    - - 66
-      - 170
-    - - 503
-      - 85
-    - - 1277
-      - 113
-    - - 1274
-      - 713
 - id: node_02
   nama: Underpass
   lat: -7.4238
@@ -148,20 +123,9 @@ nodes:
   truck_min_height_ratio: 0.06
   zones:
   - color: '#38bdf8'
-    direction: all
+    direction: up
     id: zone_2
     name: Barat
-    points:
-    - - 4
-      - 719
-    - - 6
-      - 434
-    - - 361
-      - 194
-    - - 581
-      - 207
-    - - 210
-      - 720
     polygon:
     - - 4
       - 719
@@ -174,20 +138,9 @@ nodes:
     - - 210
       - 720
   - color: '#f43f5e'
-    direction: all
+    direction: down
     id: zone_1
     name: Timur
-    points:
-    - - 216
-      - 719
-    - - 598
-      - 210
-    - - 794
-      - 210
-    - - 962
-      - 247
-    - - 1160
-      - 718
     polygon:
     - - 216
       - 719

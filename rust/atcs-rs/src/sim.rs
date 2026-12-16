@@ -4,14 +4,14 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 
 use crate::config::{CanonicalZone, RawNode, Settings, load_nodes, normalize_zones};
 use crate::detector::{BUS_CLS, CAR_CLS, Detection, MOTOR_CLS, TRUCK_CLS};
 use crate::renderer::{
     RenderExtras, draw_line_public, fill_rect_alpha, render_and_encode_jpeg_with_extras,
 };
-use crate::state::{AppState, WorkerControlEvent};
+use crate::state::{AppState, StopSignal, WorkerControlEvent};
 use crate::stats::{BucketCounts, ClassCounts, hour_wib, now_wib, slot_wib};
 use crate::tracker::TrackedDetection;
 use crate::zone_counter::ZoneEntry;
@@ -367,10 +367,14 @@ pub fn start_simulated_workers(state: AppState, settings: Settings) {
     );
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<WorkerControlEvent>();
-    let mut worker_stops: HashMap<String, Arc<Notify>> = HashMap::new();
+    let mut worker_stops: HashMap<String, Arc<StopSignal>> = HashMap::new();
 
     for (idx, node) in nodes.into_iter().enumerate() {
-        let stop = Arc::new(Notify::new());
+        if !node.enabled {
+            tracing::info!("[{}] Skipping inactive simulated node on startup", node.id);
+            continue;
+        }
+        let stop = Arc::new(StopSignal::new());
         worker_stops.insert(node.id.clone(), stop.clone());
         let st = state.clone();
         let cfg = settings.clone();
@@ -390,10 +394,13 @@ pub fn start_simulated_workers(state: AppState, settings: Settings) {
                     match ev {
                         WorkerControlEvent::StartOrRestart(node) => {
                             if let Some(old_stop) = worker_stops.remove(&node.id) {
-                                old_stop.notify_waiters();
+                                old_stop.cancel();
                                 tokio::time::sleep(Duration::from_millis(60)).await;
                             }
-                            let stop = Arc::new(Notify::new());
+                            if !node.enabled {
+                                continue;
+                            }
+                            let stop = Arc::new(StopSignal::new());
                             worker_stops.insert(node.id.clone(), stop.clone());
                             let st = st_mgr.clone();
                             let cfg = cfg_mgr.clone();
@@ -405,14 +412,14 @@ pub fn start_simulated_workers(state: AppState, settings: Settings) {
                         }
                         WorkerControlEvent::Stop(nid) => {
                             if let Some(old_stop) = worker_stops.remove(&nid) {
-                                old_stop.notify_waiters();
+                                old_stop.cancel();
                             }
                         }
                     }
                 }
                 _ = st_mgr.inner.shutdown_notify.notified() => {
                     for (_, stop) in worker_stops.drain() {
-                        stop.notify_waiters();
+                        stop.cancel();
                     }
                     break;
                 }
@@ -426,7 +433,7 @@ async fn run_simulated_node(
     settings: Settings,
     node: RawNode,
     idx: u64,
-    node_stop: Arc<Notify>,
+    node_stop: Arc<StopSignal>,
 ) {
     let _active_guard = ActiveSimGuard::enter(state.clone());
     let node_id = node.id.clone();
@@ -490,10 +497,16 @@ async fn run_simulated_node(
     let mut interval = tokio::time::interval(Duration::from_millis(120));
 
     loop {
+        if node_stop.is_cancelled() {
+            break;
+        }
         tokio::select! {
             _ = interval.tick() => {}
             _ = state.inner.shutdown_notify.notified() => break,
-            _ = node_stop.notified() => break,
+            _ = node_stop.cancelled() => break,
+        }
+        if node_stop.is_cancelled() {
+            break;
         }
         tick_idx += 1;
 
@@ -559,6 +572,9 @@ async fn run_simulated_node(
 
         let (tot_motor, tot_mobil, tot_truk) = {
             let mut map = state.inner.nodes_state.write().await;
+            if node_stop.is_cancelled() {
+                break;
+            }
             let st = map.entry(node_id.clone()).or_default();
             if !new_events.is_empty() {
                 let hk = hour_wib();
@@ -667,10 +683,14 @@ async fn run_simulated_node(
             .ok()
             .flatten();
 
-            if let Some(jpg) = jpg_opt {
+            if let Some(jpg) = jpg_opt
+                && !node_stop.is_cancelled()
+            {
                 let mut frames = state.inner.latest_frames.write().await;
-                let next_seq = frames.get(&node_id).map_or(1, |(s, _)| s + 1);
-                frames.insert(node_id.clone(), (next_seq, Bytes::from(jpg)));
+                if !node_stop.is_cancelled() {
+                    let next_seq = frames.get(&node_id).map_or(1, |(s, _)| s + 1);
+                    frames.insert(node_id.clone(), (next_seq, Bytes::from(jpg)));
+                }
                 drop(frames);
                 state.notify_frame();
             }

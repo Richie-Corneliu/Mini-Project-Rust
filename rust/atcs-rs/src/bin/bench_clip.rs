@@ -9,7 +9,7 @@ use clap::Parser;
 
 use atcs_rs::config::{detect_project_root, load_nodes, load_settings, normalize_zones};
 use atcs_rs::detector::{
-    CAR_CLS, MOTOR_CLS, RtdetrDetector, box_ioa, box_iou, postprocess_raw, prepare_input,
+    CAR_CLS, MOTOR_CLS, RtdetrDetector, box_ioa, box_iou, postprocess_raw, prepare_input_into,
 };
 use atcs_rs::renderer::render_and_encode_jpeg_with_labels;
 use atcs_rs::streamer::{find_ffmpeg, find_ffprobe};
@@ -33,6 +33,8 @@ struct Cli {
     max_frames: Option<usize>,
     #[arg(long)]
     root: Option<PathBuf>,
+    #[arg(long, default_value_t = 1)]
+    batch: usize,
 }
 
 fn probe_video_dims(ffprobe: Option<&Path>, video: &Path) -> (u32, u32) {
@@ -98,11 +100,41 @@ fn main() -> Result<()> {
         ..Default::default()
     });
 
-    let mut zc_cfg = ZoneCounterConfig::default();
-    zc_cfg.dedup_cooldown_sec = settings.counter.dedup_cooldown_sec;
-    zc_cfg.dedup_radius_px = settings.counter.dedup_radius_px;
-    zc_cfg.min_displacement_px = settings.counter.min_displacement_px;
-    zc_cfg.class_window = settings.counter.class_window;
+    let mut zc_cfg = ZoneCounterConfig {
+        dedup_cooldown_sec: settings.counter.dedup_cooldown_sec,
+        dedup_radius_px: settings.counter.dedup_radius_px,
+        min_displacement_px: settings.counter.min_displacement_px,
+        class_window: settings.counter.class_window,
+        motor_lock_frames: settings.counter.motor_lock_frames,
+        motor_flip_frames: settings.counter.motor_flip_frames,
+        car_lock_frames: settings.counter.car_lock_frames,
+        car_flip_frames: settings.counter.car_flip_frames,
+        truck_confirm_frames: settings.counter.truck_confirm_frames,
+        cabin_iou: settings.counter.cabin_iou,
+        cabin_area_ratio: settings.counter.cabin_area_ratio,
+        still_count_frames: settings.counter.still_count_frames,
+        still_min_conf: settings.counter.still_min_conf,
+        ghost_ttl_frames: settings.counter.ghost_ttl_frames,
+        ghost_radius_px: settings.counter.ghost_radius_px,
+        min_track_frames: settings.counter.min_track_frames,
+        motion_mode: node
+            .motion_mode
+            .clone()
+            .unwrap_or_else(|| settings.counter.motion_mode.clone()),
+        motion_window_frames: settings.counter.motion_window_frames,
+        stop_speed_px: settings.counter.stop_speed_px,
+        stop_frames: settings.counter.stop_frames,
+        resume_displacement_px: settings.counter.resume_displacement_px,
+        creep_displacement_px: settings.counter.creep_displacement_px,
+        resume_frames: settings.counter.resume_frames,
+        move_step_px: settings.counter.move_step_px,
+        stationary_lock_iou: settings.counter.stationary_lock_iou,
+        stationary_lock_clear_frames: settings.counter.stationary_lock_clear_frames,
+        allow_overtake_cross_zone: settings.counter.allow_overtake_cross_zone,
+        overtake_max_dist_px: settings.counter.overtake_max_dist_px,
+        cabin_rel_speed_px: settings.counter.cabin_rel_speed_px,
+        ..Default::default()
+    };
     if let Some(tma) = node.truck_min_area {
         zc_cfg.truck_min_area = tma;
         zc_cfg.truck_promote_area = tma * 1.25;
@@ -164,24 +196,95 @@ fn main() -> Result<()> {
     let mut frames: usize = 0;
     let mut unconfirmed_low_dets: u64 = 0;
     let mut overlap_warnings: u64 = 0;
+    let mut total_read_ms: f64 = 0.0;
+    let mut total_prep_ms: f64 = 0.0;
+    let mut total_ort_ms: f64 = 0.0;
+    let mut total_post_ms: f64 = 0.0;
+    let mut total_track_ms: f64 = 0.0;
+    let mut total_count_ms: f64 = 0.0;
     let mut total_infer_ms: f64 = 0.0;
+    let mut prep_buf: Vec<f32> = Vec::new();
+    let mut stopped_early = false;
+    let batch_sz = cli.batch.max(1);
     let t_start = Instant::now();
 
+    if batch_sz > 1 {
+        let mut batch_preps: Vec<atcs_rs::detector::PreparedInput> = Vec::with_capacity(batch_sz);
+        let mut batch_pool: Vec<Vec<f32>> = (0..batch_sz).map(|_| Vec::new()).collect();
+        while !cli.max_frames.is_some_and(|m| frames >= m) {
+            let t_read = Instant::now();
+            if let Err(e) = stdout.read_exact(&mut frame_buf) {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    break;
+                }
+                return Err(e.into());
+            }
+            total_read_ms += t_read.elapsed().as_secs_f64() * 1000.0;
+            frames += 1;
+            let buf = batch_pool.pop().unwrap_or_default();
+            let t_prep = Instant::now();
+            let prep = prepare_input_into(&frame_buf, w, h, imgsz, &input_name, input_is_f16, buf)?;
+            total_prep_ms += t_prep.elapsed().as_secs_f64() * 1000.0;
+            batch_preps.push(prep);
+            if batch_preps.len() == batch_sz {
+                let t_ort = Instant::now();
+                let outs = det.run_batch_raw_slice(&batch_preps)?;
+                total_ort_ms += t_ort.elapsed().as_secs_f64() * 1000.0;
+                for p in batch_preps.drain(..) {
+                    batch_pool.push(p.nchw_f32);
+                }
+                for (raw_f32, shape) in outs {
+                    let t_post = Instant::now();
+                    let dets = postprocess_raw(&det_cfg, &raw_f32, &shape, w, h, &zones, tma, sf, sn, tmhr);
+                    total_post_ms += t_post.elapsed().as_secs_f64() * 1000.0;
+                    let t_trk = Instant::now();
+                    let tracked = tracker.update(&dets);
+                    total_track_ms += t_trk.elapsed().as_secs_f64() * 1000.0;
+                    let t_cnt = Instant::now();
+                    let _ = counter.update(&tracked, (frames as f64) / 25.0, false);
+                    total_count_ms += t_cnt.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
+        }
+        if !batch_preps.is_empty() {
+            let t_ort = Instant::now();
+            let outs = det.run_batch_raw_slice(&batch_preps)?;
+            total_ort_ms += t_ort.elapsed().as_secs_f64() * 1000.0;
+            for (raw_f32, shape) in outs {
+                let dets = postprocess_raw(&det_cfg, &raw_f32, &shape, w, h, &zones, tma, sf, sn, tmhr);
+                let tracked = tracker.update(&dets);
+                let _ = counter.update(&tracked, (frames as f64) / 25.0, false);
+            }
+        }
+        stopped_early = cli.max_frames.is_some_and(|m| frames >= m);
+        total_infer_ms = total_prep_ms + total_ort_ms + total_post_ms;
+    } else {
     loop {
         if cli.max_frames.is_some_and(|m| frames >= m) {
+            stopped_early = true;
             break;
         }
+        let t_read = Instant::now();
         if let Err(e) = stdout.read_exact(&mut frame_buf) {
             if e.kind() == std::io::ErrorKind::UnexpectedEof {
                 break;
             }
             return Err(e.into());
         }
+        total_read_ms += t_read.elapsed().as_secs_f64() * 1000.0;
         frames += 1;
 
         let t_inf = Instant::now();
-        let prep = prepare_input(&frame_buf, w, h, imgsz, &input_name, input_is_f16)?;
-        let (raw_f32, shape) = det.run_raw(prep)?;
+        let t_prep = Instant::now();
+        let prep = prepare_input_into(&frame_buf, w, h, imgsz, &input_name, input_is_f16, prep_buf)?;
+        total_prep_ms += t_prep.elapsed().as_secs_f64() * 1000.0;
+
+        let t_ort = Instant::now();
+        let (raw_f32, shape) = det.run_raw_borrowed(&prep)?;
+        total_ort_ms += t_ort.elapsed().as_secs_f64() * 1000.0;
+        prep_buf = prep.nchw_f32;
+
+        let t_post = Instant::now();
         let dets = postprocess_raw(
             &det_cfg,
             &raw_f32,
@@ -194,9 +297,12 @@ fn main() -> Result<()> {
             sn,
             tmhr,
         );
+        total_post_ms += t_post.elapsed().as_secs_f64() * 1000.0;
         total_infer_ms += t_inf.elapsed().as_secs_f64() * 1000.0;
 
+        let t_trk = Instant::now();
         let tracked = tracker.update(&dets);
+        total_track_ms += t_trk.elapsed().as_secs_f64() * 1000.0;
         for td in &tracked {
             if td.tracker_id < 0 {
                 unconfirmed_low_dets += 1;
@@ -235,10 +341,12 @@ fn main() -> Result<()> {
             overlap_warnings += 1;
         }
         let now_sec = (frames as f64) / 25.0;
+        let t_cnt = Instant::now();
         let _events = counter.update(&tracked, now_sec, false);
+        total_count_ms += t_cnt.elapsed().as_secs_f64() * 1000.0;
 
         if let Some(ref dir) = cli.dump_dir
-            && frames % dump_every == 0
+            && frames.is_multiple_of(dump_every)
         {
             let mut resolved_labels: HashMap<i64, &'static str> = HashMap::new();
             for td in &tracked {
@@ -266,15 +374,18 @@ fn main() -> Result<()> {
             }
         }
     }
+    }
 
+    // Close pipe before waiting so ffmpeg never blocks on a full stdout buffer after --max-frames.
+    drop(stdout);
+    if stopped_early {
+        let _ = child.kill();
+    }
     let _ = child.wait();
     let elapsed = t_start.elapsed().as_secs_f64().max(1e-6);
     let cc = counter.class_counts();
-    let avg_infer_ms = if frames > 0 {
-        total_infer_ms / (frames as f64)
-    } else {
-        0.0
-    };
+    let denom = frames.max(1) as f64;
+    let avg_infer_ms = if frames > 0 { total_infer_ms / denom } else { 0.0 };
 
     let summary = serde_json::json!({
         "frames": frames,
@@ -293,6 +404,12 @@ fn main() -> Result<()> {
         "suppressed_direction": counter.suppressed_direction,
         "ghost_handovers": counter.ghost_handovers,
         "avg_infer_ms": avg_infer_ms,
+        "avg_read_ms": total_read_ms / denom,
+        "avg_prep_ms": total_prep_ms / denom,
+        "avg_ort_ms": total_ort_ms / denom,
+        "avg_post_ms": total_post_ms / denom,
+        "avg_track_ms": total_track_ms / denom,
+        "avg_count_ms": total_count_ms / denom,
     });
     println!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())

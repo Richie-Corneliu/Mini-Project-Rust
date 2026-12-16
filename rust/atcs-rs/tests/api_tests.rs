@@ -623,3 +623,185 @@ async fn test_monthly_csv_node_and_summary() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn test_delete_node_purges_state_and_daily_stats_no_resurrection() {
+    let root = setup_temp_project("del_purge");
+    let store = atcs_rs::stats::DailyStatsStore::new(&root, "logs/daily_stats.json");
+    let today = atcs_rs::stats::today_wib();
+    let mut day_nodes = std::collections::HashMap::new();
+    day_nodes.insert(
+        "node_01".to_string(),
+        atcs_rs::stats::NodeStatsDoc {
+            total: 10,
+            counts: atcs_rs::stats::ClassCounts { motor: 6, mobil: 3, truk: 1 },
+            ..Default::default()
+        },
+    );
+    day_nodes.insert(
+        "ghost_old".to_string(),
+        atcs_rs::stats::NodeStatsDoc {
+            total: 99,
+            counts: atcs_rs::stats::ClassCounts { motor: 99, mobil: 0, truk: 0 },
+            ..Default::default()
+        },
+    );
+    store
+        .save_atomic(&atcs_rs::stats::DailyStatsDoc {
+            date: today,
+            nodes: day_nodes,
+        })
+        .unwrap();
+
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    state.seed_from_daily_stats().await;
+    // Unregistered ghost_old must NOT be seeded or returned in /traffic-data
+    let app = api::router(state.clone());
+    let td_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traffic-data")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let td = read_json(td_resp).await;
+    assert!(td["nodes"].get("ghost_old").is_none());
+    assert!(td["nodes"].get("node_01").is_some());
+
+    // Delete node_01 -> gone from registry, runtime state, traffic-data, and today's daily_stats.json
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/nodes/node_01")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    let td_after = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/traffic-data")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(td_after["nodes"].get("node_01").is_none());
+
+    let persisted = store.load_today();
+    assert!(!persisted.nodes.contains_key("node_01"));
+
+    // Fresh boot / re-seed must NOT resurrect node_01
+    let state2 = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    state2.seed_from_daily_stats().await;
+    let app2 = api::router(state2);
+    let td_reseed = read_json(
+        app2.oneshot(
+            Request::builder()
+                .uri("/api/v1/traffic-data")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(td_reseed["nodes"].get("node_01").is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_toggle_node_inactive_and_active_preserves_counts() {
+    let root = setup_temp_project("toggle_inactive");
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    state.seed_from_daily_stats().await;
+    {
+        let mut map = state.inner.nodes_state.write().await;
+        let st = map.entry("node_01".to_string()).or_default();
+        st.motor = 25;
+        st.mobil = 10;
+        st.occupancy = 45;
+        st.fps = 24.0;
+        st.last_seen = Some(std::time::Instant::now());
+    }
+    let app = api::router(state.clone());
+
+    // Toggle inactive
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/nodes/node_01/toggle")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["node"]["enabled"], false);
+
+    let td = read_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/traffic-data")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(td["nodes"]["node_01"]["enabled"], false);
+    assert_eq!(td["nodes"]["node_01"]["status"], "NONAKTIF");
+    assert_eq!(td["nodes"]["node_01"]["stream_status"], "INACTIVE");
+    assert_eq!(td["nodes"]["node_01"]["online"], false);
+    assert_eq!(td["nodes"]["node_01"]["motor"], 25);
+    assert_eq!(td["nodes"]["node_01"]["mobil"], 10);
+
+    // Video feed returns 503 when inactive
+    let vf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/video-feed/node_01")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vf.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Toggle back active
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/nodes/node_01/toggle")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2 = read_json(resp2).await;
+    assert_eq!(body2["enabled"], true);
+
+    let _ = std::fs::remove_dir_all(&root);
+}

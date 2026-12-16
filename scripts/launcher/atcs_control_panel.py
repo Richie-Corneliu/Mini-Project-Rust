@@ -239,6 +239,8 @@ def load_node_choices(project_root: Path | str | None = None) -> list[tuple[str,
     for item in _load_raw_nodes(project_root):
         nid = str(item["id"]).strip()
         nama = str(item.get("nama") or nid).strip() or nid
+        if item.get("enabled") is False:
+            nama = f"{nama} (nonaktif)"
         out.append((nid, nama))
     return out
 

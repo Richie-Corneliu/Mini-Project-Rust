@@ -260,6 +260,7 @@ impl Default for PersistenceConfig {
 }
 
 fn default_true() -> bool { true }
+fn is_true(v: &bool) -> bool { *v }
 fn default_backoff() -> f64 { 2.0 }
 fn default_queue_size() -> usize { 3 }
 fn default_gap_thresh() -> f64 { 0.5 }
@@ -371,6 +372,8 @@ pub struct RawNode {
     pub allowed_directions: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motion_mode: Option<String>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zones: Option<Value>,
 }
@@ -393,6 +396,7 @@ pub struct PublicNodeConfig {
     pub scale_near: Option<f64>,
     pub truck_min_height_ratio: Option<f64>,
     pub allowed_directions: Option<Vec<String>>,
+    pub enabled: bool,
     pub zones: Vec<CanonicalZone>,
 }
 
@@ -418,6 +422,7 @@ impl RawNode {
             scale_near: self.scale_near,
             truck_min_height_ratio: self.truck_min_height_ratio,
             allowed_directions: self.allowed_directions.clone(),
+            enabled: self.enabled,
             zones,
         }
     }
@@ -963,6 +968,7 @@ pub fn create_node_entry(
         truck_min_height_ratio: opt_pos_float(obj.get("truck_min_height_ratio"), None),
         allowed_directions,
         motion_mode: None,
+        enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         zones: Some(canonical_to_yaml_value(&zones)),
     };
 
@@ -1011,23 +1017,52 @@ pub fn update_node_entry(
 
     let mut source_changed = false;
     if let Some(src_val) = obj.get("source") {
-        let incoming =
-            validate_source(Some(src_val)).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        let old_redacted = match &node.source {
-            Some(SourceValue::Str(s)) => redact_url(&expand_source(s)),
-            Some(SourceValue::Int(i)) => i.to_string(),
-            None => String::new(),
-        };
-        if incoming.as_display_string() != old_redacted {
-            let old_display = node
-                .source
-                .as_ref()
-                .map(|s| s.as_display_string())
-                .unwrap_or_default();
-            if incoming.as_display_string() != old_display {
-                source_changed = true;
+        let is_empty_or_redacted = src_val.is_null()
+            || src_val
+                .as_str()
+                .is_some_and(|s| s.trim().is_empty() || s.contains("***:***@"));
+        if !is_empty_or_redacted {
+            let incoming =
+                validate_source(Some(src_val)).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            let old_redacted = match &node.source {
+                Some(SourceValue::Str(s)) => redact_url(&expand_source(s)),
+                Some(SourceValue::Int(i)) => i.to_string(),
+                None => String::new(),
+            };
+            if incoming.as_display_string() != old_redacted {
+                let old_display = node
+                    .source
+                    .as_ref()
+                    .map(|s| s.as_display_string())
+                    .unwrap_or_default();
+                if incoming.as_display_string() != old_display {
+                    source_changed = true;
+                }
+                node.source = Some(incoming);
             }
-            node.source = Some(incoming);
+        }
+    }
+
+    if let Some(en) = obj.get("enabled").and_then(Value::as_bool) {
+        node.enabled = en;
+    }
+    if obj.contains_key("allowed_directions") {
+        match obj.get("allowed_directions") {
+            None | Some(Value::Null) => node.allowed_directions = None,
+            Some(Value::Array(arr)) => {
+                let dirs: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                    .filter(|s| is_valid_direction(s))
+                    .collect();
+                node.allowed_directions = if dirs.is_empty() { None } else { Some(dirs) };
+            }
+            _ => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "allowed_directions must be an array".to_string(),
+                ));
+            }
         }
     }
 
@@ -1054,6 +1089,23 @@ pub fn update_node_entry(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     Ok((updated, source_changed))
+}
+
+pub fn set_node_enabled_entry(
+    path: &Path,
+    node_id: &str,
+    enabled: Option<bool>,
+) -> Result<RawNode, (StatusCode, String)> {
+    let raw_text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut nodes = load_nodes(path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let Some(node) = nodes.iter_mut().find(|n| n.id == node_id) else {
+        return Err((StatusCode::NOT_FOUND, format!("Node {node_id} not found")));
+    };
+    node.enabled = enabled.unwrap_or(!node.enabled);
+    let updated = node.clone();
+    atomic_write_nodes(path, &raw_text, &nodes)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(updated)
 }
 
 pub fn delete_node_entry(path: &Path, node_id: &str) -> Result<(), (StatusCode, String)> {

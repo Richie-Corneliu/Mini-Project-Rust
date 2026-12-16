@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -21,8 +22,8 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
 
 use crate::config::{
-    CanonicalZone, RawNode, create_node_entry, delete_node_entry, load_nodes, normalize_zones,
-    save_zones_entry, update_node_entry,
+    CanonicalZone, RawNode, create_node_entry, delete_node_entry, normalize_zones,
+    save_zones_entry, set_node_enabled_entry, update_node_entry,
 };
 use crate::state::{
     AppState, NodeLiveState, PREVIEW_TTL_SEC, PublicNodeState, WorkerControlEvent,
@@ -56,15 +57,16 @@ fn require_api_key(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError
 }
 
 fn registry_map(state: &AppState) -> HashMap<String, RawNode> {
-    load_nodes(&state.inner.nodes_path)
-        .unwrap_or_default()
-        .into_iter()
+    state
+        .load_nodes_cached()
+        .iter()
+        .cloned()
         .map(|n| (n.id.clone(), n))
         .collect()
 }
 
-fn ordered_registry(state: &AppState) -> Vec<RawNode> {
-    load_nodes(&state.inner.nodes_path).unwrap_or_default()
+fn ordered_registry(state: &AppState) -> Arc<Vec<RawNode>> {
+    state.load_nodes_cached()
 }
 
 pub fn router(state: AppState) -> Router {
@@ -83,6 +85,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/nodes/{node_id}",
             put(update_node).delete(delete_node),
         )
+        .route("/api/v1/nodes/{node_id}/toggle", post(toggle_node_enabled))
         .route("/api/v1/history/dates", get(get_history_dates))
         .route("/api/v1/history/{node_id}/{date}", get(get_node_history))
         .route("/api/v1/traffic-data", get(get_traffic_data))
@@ -121,7 +124,7 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn root_fallback(State(state): State<AppState>) -> Json<Value> {
-    let ids: Vec<String> = ordered_registry(&state).into_iter().map(|n| n.id).collect();
+    let ids: Vec<String> = ordered_registry(&state).iter().map(|n| n.id.clone()).collect();
     Json(json!({
         "message": "Smart ATCS API Server Running",
         "status": "active",
@@ -130,7 +133,7 @@ async fn root_fallback(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn api_status(State(state): State<AppState>) -> Json<Value> {
-    let ids: Vec<String> = ordered_registry(&state).into_iter().map(|n| n.id).collect();
+    let ids: Vec<String> = ordered_registry(&state).iter().map(|n| n.id.clone()).collect();
     Json(json!({
         "message": "Smart ATCS API Server Running",
         "status": "active",
@@ -176,21 +179,15 @@ async fn ack_alerts(
 }
 
 async fn build_live_traffic_snapshot(state: &AppState) -> (String, HashMap<String, PublicNodeState>) {
-    let reg = registry_map(state);
+    let nodes_arc = ordered_registry(state);
     let today = today_wib();
     let now = Instant::now();
-    let tracked = state.inner.nodes_state.read().await.clone();
-    let mut snap: HashMap<String, PublicNodeState> = HashMap::new();
-    for (nid, st) in &tracked {
-        snap.insert(
-            nid.clone(),
-            build_public_state(nid, reg.get(nid), st, now),
-        );
-    }
     let blank = NodeLiveState::default();
-    for (nid, rn) in &reg {
-        snap.entry(nid.clone())
-            .or_insert_with(|| build_public_state(nid, Some(rn), &blank, now));
+    let mut snap: HashMap<String, PublicNodeState> = HashMap::with_capacity(nodes_arc.len());
+    let tracked = state.inner.nodes_state.read().await;
+    for rn in nodes_arc.iter() {
+        let st = tracked.get(&rn.id).unwrap_or(&blank);
+        snap.insert(rn.id.clone(), build_public_state(&rn.id, Some(rn), st, now));
     }
     (today, snap)
 }
@@ -290,13 +287,16 @@ async fn create_node(
     require_api_key(&state, &headers)?;
     let saved = create_node_entry(&state.inner.nodes_path, &payload)
         .map_err(|(st, msg)| err_resp(st, msg))?;
+    state.invalidate_nodes_cache();
     {
         let mut map = state.inner.nodes_state.write().await;
         map.entry(saved.id.clone()).or_default();
     }
-    state
-        .emit_worker_event(WorkerControlEvent::StartOrRestart(saved.clone()))
-        .await;
+    if saved.enabled {
+        state
+            .emit_worker_event(WorkerControlEvent::StartOrRestart(saved.clone()))
+            .await;
+    }
     Ok((
         StatusCode::CREATED,
         Json(json!({ "node": saved.to_public() })),
@@ -312,12 +312,57 @@ async fn update_node(
     require_api_key(&state, &headers)?;
     let (saved, source_changed) = update_node_entry(&state.inner.nodes_path, &node_id, &payload)
         .map_err(|(st, msg)| err_resp(st, msg))?;
-    state
-        .emit_worker_event(WorkerControlEvent::StartOrRestart(saved.clone()))
-        .await;
+    state.invalidate_nodes_cache();
+    if saved.enabled {
+        state
+            .emit_worker_event(WorkerControlEvent::StartOrRestart(saved.clone()))
+            .await;
+    } else {
+        state
+            .emit_worker_event(WorkerControlEvent::Stop(node_id.clone()))
+            .await;
+        state.deactivate_node_runtime(&node_id).await;
+    }
     Ok(Json(json!({
         "node": saved.to_public(),
         "source_changed": source_changed
+    })))
+}
+
+async fn toggle_node_enabled(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    require_api_key(&state, &headers)?;
+    let desired = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| v.get("enabled").and_then(Value::as_bool))
+    };
+    let saved = set_node_enabled_entry(&state.inner.nodes_path, &node_id, desired)
+        .map_err(|(st, msg)| err_resp(st, msg))?;
+    state.invalidate_nodes_cache();
+    if saved.enabled {
+        {
+            let mut map = state.inner.nodes_state.write().await;
+            map.entry(node_id.clone()).or_default();
+        }
+        state
+            .emit_worker_event(WorkerControlEvent::StartOrRestart(saved.clone()))
+            .await;
+    } else {
+        state
+            .emit_worker_event(WorkerControlEvent::Stop(node_id.clone()))
+            .await;
+        state.deactivate_node_runtime(&node_id).await;
+    }
+    Ok(Json(json!({
+        "node": saved.to_public(),
+        "enabled": saved.enabled
     })))
 }
 
@@ -329,21 +374,21 @@ async fn delete_node(
     require_api_key(&state, &headers)?;
     delete_node_entry(&state.inner.nodes_path, &node_id)
         .map_err(|(st, msg)| err_resp(st, msg))?;
+    state.invalidate_nodes_cache();
     state
         .emit_worker_event(WorkerControlEvent::Stop(node_id.clone()))
         .await;
-
-    {
-        state.inner.nodes_state.write().await.remove(&node_id);
-        state.inner.latest_frames.write().await.remove(&node_id);
-        state.inner.command_queue.write().await.remove(&node_id);
-        state.inner.preview_expires.write().await.remove(&node_id);
-    }
+    state.purge_node_runtime(&node_id).await;
+    state.inner.stats_store.remove_node_from_today(&node_id);
 
     let remaining = ordered_registry(&state);
     let mut focus = state.inner.active_focus.write().await;
     if focus.as_deref() == Some(node_id.as_str()) {
-        *focus = remaining.first().map(|n| n.id.clone());
+        *focus = remaining
+            .iter()
+            .find(|n| n.enabled)
+            .or_else(|| remaining.first())
+            .map(|n| n.id.clone());
     }
     Ok(Json(json!({
         "deleted": node_id,
@@ -651,6 +696,7 @@ async fn save_node_zones(
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
     let saved = save_zones_entry(&state.inner.nodes_path, &node_id, prepared)
         .map_err(|(st, msg)| err_resp(st, msg))?;
+    state.invalidate_nodes_cache();
     let cmd = json!({ "action": "update_zone", "zones": saved, "applied": true });
     state
         .inner
@@ -692,6 +738,7 @@ async fn control_node(
                 .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
             let saved = save_zones_entry(&state.inner.nodes_path, &node_id, prepared.clone())
                 .unwrap_or(prepared);
+            state.invalidate_nodes_cache();
             let cmd = json!({ "action": "update_zone", "zones": saved, "applied": true });
             state
                 .inner
@@ -1599,6 +1646,12 @@ async fn snapshot_node(
     if !reg.contains_key(&node_id) && !has_state {
         return Err(err_resp(StatusCode::NOT_FOUND, format!("unknown node {node_id}")));
     }
+    if reg.get(&node_id).is_some_and(|n| !n.enabled) {
+        return Err(err_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node is inactive",
+        ));
+    }
     let frame_opt = state.inner.latest_frames.read().await.get(&node_id).cloned();
     let Some((_, jpg)) = frame_opt else {
         state.touch_preview(&node_id, PREVIEW_TTL_SEC).await;
@@ -1633,6 +1686,12 @@ async fn video_feed(
     let has_state = state.inner.nodes_state.read().await.contains_key(&node_id);
     if !reg.contains_key(&node_id) && !has_state {
         return Err(err_resp(StatusCode::NOT_FOUND, format!("unknown node {node_id}")));
+    }
+    if reg.get(&node_id).is_some_and(|n| !n.enabled) {
+        return Err(err_resp(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "node is inactive",
+        ));
     }
 
     let viewer_guard = state.add_viewer(&node_id);

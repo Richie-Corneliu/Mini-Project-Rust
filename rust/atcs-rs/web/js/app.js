@@ -172,6 +172,7 @@ const el = {
   crudScaleFar: document.getElementById("crud-scale-far"),
   crudScaleNear: document.getElementById("crud-scale-near"),
   crudDirections: document.getElementById("crud-directions"),
+  crudEnabled: document.getElementById("crud-enabled"),
   crudStatus: document.getElementById("crud-status"),
   crudCancelBtn: document.getElementById("crud-cancel-btn"),
 };
@@ -329,8 +330,14 @@ function nodeVolume(n) {
   return (Number(n?.motor) || 0) + (Number(n?.mobil) || 0) + (Number(n?.truk) || 0);
 }
 
+function nodeDisplayStatus(n) {
+  if (n && n.enabled === false) return "NONAKTIF";
+  return n?.online ? n.status || "LANCAR" : "OFFLINE";
+}
+
 function matchesFilter(n) {
   if (statusFilter === "ALL") return true;
+  if (n && n.enabled === false) return false;
   if (statusFilter === "LANCAR") return n.status === "LANCAR";
   if (statusFilter === "CONGESTED") return n.status === "PADAT" || n.status === "MACET";
   return true;
@@ -350,7 +357,7 @@ function syncMapMarkers() {
       continue;
     }
     validIds.add(id);
-    const stClass = n.online ? `st-${n.status || "LANCAR"}` : "st-OFFLINE";
+    const stClass = `st-${nodeDisplayStatus(n)}`;
     const vol = fmtNum.format(nodeVolume(n));
     const html = `<div class="map-node-pin ${stClass}"><span>${escapeHtml(n.nama || id)}</span><span class="tabular">${vol}</span></div>`;
     const icon = L.divIcon({
@@ -392,7 +399,8 @@ function showHoverPreview(nodeId, mouseEv) {
   if (!n || !el.hoverPopup) return;
 
   el.hoverName.textContent = n.nama || nodeId;
-  const st = n.stream_status || (n.online ? "LIVE" : "OFFLINE");
+  const inactive = n.enabled === false;
+  const st = inactive ? "NONAKTIF" : n.stream_status || (n.online ? "LIVE" : "OFFLINE");
   el.hoverBadge.textContent = st;
   el.hoverBadge.className = `status-pill st-${st}`;
   el.hoverMotor.textContent = fmtNum.format(n.motor || 0);
@@ -404,16 +412,21 @@ function showHoverPreview(nodeId, mouseEv) {
     hoverImgEl.remove();
     hoverImgEl = null;
   }
-  if (el.hoverVideoEmpty) el.hoverVideoEmpty.hidden = false;
+  if (el.hoverVideoEmpty) {
+    el.hoverVideoEmpty.textContent = inactive ? "Simpang sedang dinonaktifkan" : "Pratinjau memuat...";
+    el.hoverVideoEmpty.hidden = false;
+  }
 
-  const img = document.createElement("img");
-  img.alt = `Pratinjau ${n.nama || nodeId}`;
-  img.onload = () => {
-    if (el.hoverVideoEmpty) el.hoverVideoEmpty.hidden = true;
-  };
-  img.src = `${API_BASE}/video-feed/${encodeURIComponent(nodeId)}?preview=1&t=${Date.now()}`;
-  el.hoverVideoWrap.appendChild(img);
-  hoverImgEl = img;
+  if (!inactive) {
+    const img = document.createElement("img");
+    img.alt = `Pratinjau ${n.nama || nodeId}`;
+    img.onload = () => {
+      if (el.hoverVideoEmpty) el.hoverVideoEmpty.hidden = true;
+    };
+    img.src = `${API_BASE}/video-feed/${encodeURIComponent(nodeId)}?preview=1&t=${Date.now()}`;
+    el.hoverVideoWrap.appendChild(img);
+    hoverImgEl = img;
+  }
 
   const x = Math.min(window.innerWidth - 284, Math.max(16, (mouseEv?.clientX || 200) + 14));
   const y = Math.min(window.innerHeight - 240, Math.max(82, (mouseEv?.clientY || 200) - 24));
@@ -447,6 +460,7 @@ function renderMapPanels() {
   let totalMobil = 0;
   let totalTruk = 0;
   let liveCount = 0;
+  let activeTotal = 0;
   let lancarCount = 0;
   let congestedCount = 0;
 
@@ -459,17 +473,24 @@ function renderMapPanels() {
     totalMobil += c;
     totalTruk += t;
     totalAll += m + c + t;
-    if (n.online) liveCount += 1;
-    if (n.status === "LANCAR") lancarCount += 1;
-    if (n.status === "PADAT" || n.status === "MACET") congestedCount += 1;
+    if (n.enabled !== false) {
+      activeTotal += 1;
+      if (n.online) liveCount += 1;
+      if (n.status === "LANCAR") lancarCount += 1;
+      if (n.status === "PADAT" || n.status === "MACET") congestedCount += 1;
+    }
   }
 
   if (el.liveBadge && el.liveBadgeText) {
     el.liveBadgeText.textContent =
-      list.length === 0 ? "MENUNGGU NODE" : `LIVE ${liveCount}/${list.length} SIMPANG`;
+      list.length === 0
+        ? "MENUNGGU NODE"
+        : activeTotal === 0
+          ? "SEMUA NONAKTIF"
+          : `LIVE ${liveCount}/${activeTotal} SIMPANG`;
     el.liveBadge.className = "live-pill";
-    if (list.length > 0 && liveCount === 0) el.liveBadge.classList.add("is-offline");
-    else if (liveCount < list.length) el.liveBadge.classList.add("is-degraded");
+    if (activeTotal > 0 && liveCount === 0) el.liveBadge.classList.add("is-offline");
+    else if (liveCount < activeTotal) el.liveBadge.classList.add("is-degraded");
   }
 
   if (el.filterCountAll) el.filterCountAll.textContent = String(list.length);
@@ -479,7 +500,7 @@ function renderMapPanels() {
 
   if (el.menuCount) el.menuCount.textContent = `${list.length} titik`;
   if (el.totalKendaraan) el.totalKendaraan.textContent = fmtNum.format(totalAll);
-  if (el.totalSimpang) el.totalSimpang.textContent = `${liveCount} / ${list.length}`;
+  if (el.totalSimpang) el.totalSimpang.textContent = `${liveCount} / ${activeTotal}`;
 
   const denom = Math.max(totalAll, 1);
   if (el.splitMotor) el.splitMotor.style.width = `${(totalMotor / denom) * 100}%`;
@@ -493,11 +514,12 @@ function renderMapPanels() {
     } else {
       el.menuList.innerHTML = filtered
         .map(([id, n]) => {
-          const st = n.online ? n.status || "LANCAR" : "OFFLINE";
-          const streamSt = n.stream_status || (n.online ? "LIVE" : "OFFLINE");
-          const fpsTxt = n.fps ? `${Number(n.fps).toFixed(1)} fps` : "0.0 fps";
+          const inactive = n.enabled === false;
+          const st = nodeDisplayStatus(n);
+          const streamSt = inactive ? "INACTIVE" : n.stream_status || (n.online ? "LIVE" : "OFFLINE");
+          const fpsTxt = inactive ? "dijeda" : n.fps ? `${Number(n.fps).toFixed(1)} fps` : "0.0 fps";
           return `<li>
-            <button type="button" class="menu-card" data-node-id="${escapeHtml(id)}">
+            <button type="button" class="menu-card${inactive ? " is-inactive" : ""}" data-node-id="${escapeHtml(id)}">
               <div class="menu-card-main">
                 <span class="menu-card-title">${escapeHtml(n.nama || id)}</span>
                 <div class="menu-card-meta">
@@ -523,8 +545,9 @@ function renderMapPanels() {
   if (el.macosDock) {
     el.macosDock.innerHTML = list
       .map(([id, n]) => {
-        const st = n.online ? n.status || "LANCAR" : "OFFLINE";
-        return `<button type="button" class="dock-item" data-node-id="${escapeHtml(id)}" title="Buka ${escapeHtml(n.nama || id)}">
+        const inactive = n.enabled === false;
+        const st = nodeDisplayStatus(n);
+        return `<button type="button" class="dock-item${inactive ? " is-inactive" : ""}" data-node-id="${escapeHtml(id)}" title="Buka ${escapeHtml(n.nama || id)}">
           <span class="fdot st-${escapeHtml(st)}" aria-hidden="true"></span>
           <span class="dock-item-name">${escapeHtml(n.nama || id)}</span>
           <span class="dock-item-vol">${fmtNum.format(nodeVolume(n))}</span>
@@ -574,7 +597,7 @@ function openWall() {
 
 function syncWallTiles() {
   if (currentView !== "wall" || !el.wallGrid) return;
-  const list = Array.from(nodes.entries());
+  const list = Array.from(nodes.entries()).filter(([, n]) => n.enabled !== false);
   const seen = new Set();
   let totVol = 0;
   let totSmp = 0;
@@ -583,7 +606,7 @@ function syncWallTiles() {
     seen.add(id);
     totVol += nodeVolume(n);
     totSmp += Number(n.smp_total) || 0;
-    const st = n.online ? n.status || "LANCAR" : "OFFLINE";
+    const st = nodeDisplayStatus(n);
     const fpsTxt = n.fps ? `${Number(n.fps).toFixed(1)} FPS` : "0.0 FPS";
     const smpTxt = (Number(n.smp_total) || 0).toFixed(1);
 
@@ -672,8 +695,12 @@ function openCounting(id) {
   el.viewWall?.classList.remove("is-visible");
   el.viewCount.classList.add("is-visible");
 
-  el.feed.src = `${API_BASE}/video-feed/${encodeURIComponent(id)}?t=${Date.now()}`;
-  apiPost(`${API_BASE}/set-focus/${encodeURIComponent(id)}`, { method: "POST" }, false).catch(() => {});
+  if (n.enabled === false) {
+    el.feed.removeAttribute("src");
+  } else {
+    el.feed.src = `${API_BASE}/video-feed/${encodeURIComponent(id)}?t=${Date.now()}`;
+    apiPost(`${API_BASE}/set-focus/${encodeURIComponent(id)}`, { method: "POST" }, false).catch(() => {});
+  }
 
   closeZoneEditor();
   renderAnalytics(n);
@@ -713,14 +740,24 @@ function renderAnalytics(node) {
   const total = nodeVolume(node);
   if (el.panelPlace) el.panelPlace.textContent = node.nama || selectedId;
   if (el.camChip) {
-    const fps = node.fps ? `${Number(node.fps).toFixed(1)} FPS` : "OFFLINE";
+    const inactive = node.enabled === false;
+    const fps = inactive
+      ? "NONAKTIF"
+      : node.fps
+        ? `${Number(node.fps).toFixed(1)} FPS`
+        : "OFFLINE";
     el.camChip.textContent = `${(selectedId || "").toUpperCase()} · ${fps}`;
-    el.camChip.className = `cam-chip st-${node.online ? node.status || "LANCAR" : "MACET"}`;
+    el.camChip.className = `cam-chip st-${inactive ? "NONAKTIF" : node.online ? node.status || "LANCAR" : "MACET"}`;
   }
 
   if (el.streamOverlay) {
-    const reconnecting = !selectedDate && (!node.online || node.stream_status === "RECONNECTING");
+    const inactive = node.enabled === false;
+    const reconnecting =
+      !inactive && !selectedDate && (!node.online || node.stream_status === "RECONNECTING");
     el.streamOverlay.hidden = !reconnecting;
+  }
+  if (el.controlStatus && node.enabled === false) {
+    el.controlStatus.textContent = "Simpang nonaktif (aktifkan kembali lewat Kelola Simpang).";
   }
 
   if (el.toggleRecordBtn && el.toggleRecordLabel) {
@@ -1342,6 +1379,7 @@ function resetCrudForm() {
   el.crudModePill.textContent = "BARU";
   el.crudId.disabled = false;
   el.crudForm.reset();
+  if (el.crudEnabled) el.crudEnabled.checked = true;
   el.crudStatus.textContent = "";
   renderCrudNodeList();
 }
@@ -1365,37 +1403,81 @@ function selectCrudNode(nodeId) {
   el.crudDirections.value = Array.isArray(n.allowed_directions)
     ? n.allowed_directions.join(", ")
     : "";
+  if (el.crudEnabled) el.crudEnabled.checked = n.enabled !== false;
   el.crudStatus.textContent = "";
   renderCrudNodeList();
 }
 
 function renderCrudNodeList() {
   el.crudNodeList.innerHTML = registryNodes
-    .map(
-      (n) => `<li class="crud-node-row${crudEditingId === n.id ? " is-selected" : ""}">
+    .map((n) => {
+      const inactive = n.enabled === false;
+      return `<li class="crud-node-row${crudEditingId === n.id ? " is-selected" : ""}${inactive ? " is-inactive" : ""}">
       <button type="button" class="crud-node-select" data-id="${escapeHtml(n.id)}">
         <strong>${escapeHtml(n.nama || n.id)}</strong>
-        <span>${escapeHtml(n.id)}</span>
+        <span>${escapeHtml(n.id)}${inactive ? " · NONAKTIF" : ""}</span>
       </button>
-      <button type="button" class="crud-node-del" data-del="${escapeHtml(n.id)}">Hapus</button>
-    </li>`
-    )
+      <div class="crud-node-actions">
+        <button type="button" class="crud-node-toggle${inactive ? " is-inactive" : ""}" data-toggle="${escapeHtml(n.id)}">${inactive ? "Aktifkan" : "Nonaktif"}</button>
+        <button type="button" class="crud-node-del" data-del="${escapeHtml(n.id)}">Hapus</button>
+      </div>
+    </li>`;
+    })
     .join("");
 
   el.crudNodeList.querySelectorAll(".crud-node-select").forEach((b) => {
     b.addEventListener("click", () => selectCrudNode(b.dataset.id));
   });
+  el.crudNodeList.querySelectorAll(".crud-node-toggle").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const id = b.dataset.toggle;
+      const res = await apiPost(`${API_BASE}/nodes/${encodeURIComponent(id)}/toggle`, {
+        method: "POST",
+      });
+      if (res.ok) {
+        const body = await res.json().catch(() => ({}));
+        const nowEnabled = body.enabled !== false;
+        el.crudStatus.textContent = nowEnabled
+          ? `Simpang ${id} diaktifkan.`
+          : `Simpang ${id} dinonaktifkan (kamera dijeda).`;
+        await loadRegistryNodes();
+        if (crudEditingId === id) selectCrudNode(id);
+        await pollTrafficData();
+      } else {
+        const body = await res.json().catch(() => ({}));
+        el.crudStatus.textContent = body.detail || "Gagal mengubah status simpang.";
+      }
+    });
+  });
   el.crudNodeList.querySelectorAll(".crud-node-del").forEach((b) => {
     b.addEventListener("click", async () => {
       const id = b.dataset.del;
-      if (!window.confirm(`Hapus simpang ${id}?`)) return;
+      if (!window.confirm(`Hapus permanen simpang ${id}?`)) return;
       const res = await apiPost(`${API_BASE}/nodes/${encodeURIComponent(id)}`, {
         method: "DELETE",
       });
       if (res.ok) {
+        nodes.delete(id);
+        const mk = markers.get(id);
+        if (mk && map) {
+          map.removeLayer(mk);
+          markers.delete(id);
+        }
+        const wt = wallTiles.get(id);
+        if (wt) {
+          wt.img?.removeAttribute("src");
+          wt.tile?.remove();
+          wallTiles.delete(id);
+        }
+        if (selectedId === id) backToMap();
+        renderMapPanels();
         if (crudEditingId === id) resetCrudForm();
+        el.crudStatus.textContent = `Simpang ${id} berhasil dihapus permanen.`;
         await loadRegistryNodes();
         await pollTrafficData();
+      } else {
+        const body = await res.json().catch(() => ({}));
+        el.crudStatus.textContent = body.detail || "Gagal menghapus simpang.";
       }
     });
   });
@@ -1975,6 +2057,7 @@ function bindEvents() {
       lat: Number(el.crudLat.value),
       lng: Number(el.crudLng.value),
       source: el.crudSource.value.trim(),
+      enabled: el.crudEnabled ? Boolean(el.crudEnabled.checked) : true,
     };
     if (!crudEditingId && el.crudId.value.trim()) payload.id = el.crudId.value.trim();
     if (el.crudTruckArea.value) payload.truck_min_area = Number(el.crudTruckArea.value);

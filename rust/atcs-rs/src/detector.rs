@@ -7,7 +7,7 @@ use half::f16;
 use ort::ep;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
-use ort::value::{Tensor, TensorElementType, ValueType};
+use ort::value::{TensorElementType, TensorRef, ValueType};
 
 use crate::config::{CanonicalZone, DetectorConfig};
 
@@ -424,27 +424,93 @@ pub fn apply_size_heuristics(
     dets
 }
 
-/// Bilinear resize RGB24 -> NCHW float32 normalized to [0.0, 1.0].
-pub fn resize_rgb_bilinear(
+/// Bilinear resize RGB24 -> NCHW float32 normalized to [0.0, 1.0], reusing `out`.
+pub fn resize_rgb_bilinear_into(
     rgb: &[u8],
     src_w: u32,
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
-) -> Vec<f32> {
+    out: &mut Vec<f32>,
+) {
     let dw = dst_w as usize;
     let dh = dst_h as usize;
     let sw = src_w as usize;
     let sh = src_h as usize;
     let plane = dw * dh;
-    let mut out = vec![0.0f32; 3 * plane];
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || rgb.len() < sw * sh * 3 {
-        return out;
+    let total = 3 * plane;
+    if out.len() != total {
+        out.resize(total, 0.0f32);
     }
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || rgb.len() < sw * sh * 3 {
+        out.fill(0.0);
+        return;
+    }
+
+    let (r_plane, rest) = out.split_at_mut(plane);
+    let (g_plane, b_plane) = rest.split_at_mut(plane);
 
     let scale_x = sw as f32 / dw as f32;
     let scale_y = sh as f32 / dh as f32;
     let inv255 = 1.0f32 / 255.0;
+    let src_stride = sw * 3;
+
+    // Exact fast path for 2:1 horizontal downsampling (e.g. 1280x720 -> 640x640):
+    // wx0 == wx == 0.5 for every output column. Unroll 4 output pixels per iteration
+    // (24 source bytes -> 4 contiguous f32 stores per plane) for clean auto-vectorization.
+    if sw == 2 * dw {
+        let half_inv255 = 0.5f32 * inv255;
+        let full_chunks = dw / 4;
+        for dy in 0..dh {
+            let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let wy = sy - y0 as f32;
+            let wy0_h = (1.0 - wy) * half_inv255;
+            let wy1_h = wy * half_inv255;
+
+            let row0 = &rgb[y0 * src_stride..(y0 + 1) * src_stride];
+            let row1 = &rgb[y1 * src_stride..(y1 + 1) * src_stride];
+            let r_row = &mut r_plane[dy * dw..(dy + 1) * dw];
+            let g_row = &mut g_plane[dy * dw..(dy + 1) * dw];
+            let b_row = &mut b_plane[dy * dw..(dy + 1) * dw];
+
+            let mut si = 0usize;
+            for c in 0..full_chunks {
+                let s0 = &row0[si..si + 24];
+                let s1 = &row1[si..si + 24];
+                let di = c * 4;
+                let rd = &mut r_row[di..di + 4];
+                let gd = &mut g_row[di..di + 4];
+                let bd = &mut b_row[di..di + 4];
+
+                rd[0] = (s0[0] as u32 + s0[3] as u32) as f32 * wy0_h + (s1[0] as u32 + s1[3] as u32) as f32 * wy1_h;
+                rd[1] = (s0[6] as u32 + s0[9] as u32) as f32 * wy0_h + (s1[6] as u32 + s1[9] as u32) as f32 * wy1_h;
+                rd[2] = (s0[12] as u32 + s0[15] as u32) as f32 * wy0_h + (s1[12] as u32 + s1[15] as u32) as f32 * wy1_h;
+                rd[3] = (s0[18] as u32 + s0[21] as u32) as f32 * wy0_h + (s1[18] as u32 + s1[21] as u32) as f32 * wy1_h;
+
+                gd[0] = (s0[1] as u32 + s0[4] as u32) as f32 * wy0_h + (s1[1] as u32 + s1[4] as u32) as f32 * wy1_h;
+                gd[1] = (s0[7] as u32 + s0[10] as u32) as f32 * wy0_h + (s1[7] as u32 + s1[10] as u32) as f32 * wy1_h;
+                gd[2] = (s0[13] as u32 + s0[16] as u32) as f32 * wy0_h + (s1[13] as u32 + s1[16] as u32) as f32 * wy1_h;
+                gd[3] = (s0[19] as u32 + s0[22] as u32) as f32 * wy0_h + (s1[19] as u32 + s1[22] as u32) as f32 * wy1_h;
+
+                bd[0] = (s0[2] as u32 + s0[5] as u32) as f32 * wy0_h + (s1[2] as u32 + s1[5] as u32) as f32 * wy1_h;
+                bd[1] = (s0[8] as u32 + s0[11] as u32) as f32 * wy0_h + (s1[8] as u32 + s1[11] as u32) as f32 * wy1_h;
+                bd[2] = (s0[14] as u32 + s0[17] as u32) as f32 * wy0_h + (s1[14] as u32 + s1[17] as u32) as f32 * wy1_h;
+                bd[3] = (s0[20] as u32 + s0[23] as u32) as f32 * wy0_h + (s1[20] as u32 + s1[23] as u32) as f32 * wy1_h;
+                si += 24;
+            }
+            for dx in (full_chunks * 4)..dw {
+                let off = dx * 6;
+                let p0 = &row0[off..off + 6];
+                let p1 = &row1[off..off + 6];
+                r_row[dx] = (p0[0] as u32 + p0[3] as u32) as f32 * wy0_h + (p1[0] as u32 + p1[3] as u32) as f32 * wy1_h;
+                g_row[dx] = (p0[1] as u32 + p0[4] as u32) as f32 * wy0_h + (p1[1] as u32 + p1[4] as u32) as f32 * wy1_h;
+                b_row[dx] = (p0[2] as u32 + p0[5] as u32) as f32 * wy0_h + (p1[2] as u32 + p1[5] as u32) as f32 * wy1_h;
+            }
+        }
+        return;
+    }
 
     let x_lut: Vec<(usize, usize, f32, f32)> = (0..dw)
         .map(|dx| {
@@ -452,7 +518,7 @@ pub fn resize_rgb_bilinear(
             let x0 = sx.floor() as usize;
             let x1 = (x0 + 1).min(sw - 1);
             let wx = sx - x0 as f32;
-            (x0, x1, 1.0 - wx, wx)
+            (x0 * 3, x1 * 3, 1.0 - wx, wx)
         })
         .collect();
 
@@ -461,37 +527,43 @@ pub fn resize_rgb_bilinear(
         let y0 = sy.floor() as usize;
         let y1 = (y0 + 1).min(sh - 1);
         let wy = sy - y0 as f32;
-        let wy0 = 1.0 - wy;
-        let row0 = y0 * sw;
-        let row1 = y1 * sw;
-        let row_dst = dy * dw;
+        let wy0_s = (1.0 - wy) * inv255;
+        let wy1_s = wy * inv255;
 
-        for (dx, &(x0, x1, wx0, wx)) in x_lut.iter().enumerate() {
-            let i00 = (row0 + x0) * 3;
-            let i01 = (row0 + x1) * 3;
-            let i10 = (row1 + x0) * 3;
-            let i11 = (row1 + x1) * 3;
+        let row0 = &rgb[y0 * src_stride..(y0 + 1) * src_stride];
+        let row1 = &rgb[y1 * src_stride..(y1 + 1) * src_stride];
+        let r_row = &mut r_plane[dy * dw..(dy + 1) * dw];
+        let g_row = &mut g_plane[dy * dw..(dy + 1) * dw];
+        let b_row = &mut b_plane[dy * dw..(dy + 1) * dw];
 
-            let w00 = wy0 * wx0 * inv255;
-            let w01 = wy0 * wx * inv255;
-            let w10 = wy * wx0 * inv255;
-            let w11 = wy * wx * inv255;
-
-            let dst_idx = row_dst + dx;
-            out[dst_idx] = rgb[i00] as f32 * w00
-                + rgb[i01] as f32 * w01
-                + rgb[i10] as f32 * w10
-                + rgb[i11] as f32 * w11;
-            out[plane + dst_idx] = rgb[i00 + 1] as f32 * w00
-                + rgb[i01 + 1] as f32 * w01
-                + rgb[i10 + 1] as f32 * w10
-                + rgb[i11 + 1] as f32 * w11;
-            out[2 * plane + dst_idx] = rgb[i00 + 2] as f32 * w00
-                + rgb[i01 + 2] as f32 * w01
-                + rgb[i10 + 2] as f32 * w10
-                + rgb[i11 + 2] as f32 * w11;
+        for ((&(i0, i1, wx0, wx), r_dst), (g_dst, b_dst)) in x_lut
+            .iter()
+            .zip(r_row.iter_mut())
+            .zip(g_row.iter_mut().zip(b_row.iter_mut()))
+        {
+            let r0 = row0[i0] as f32 * wx0 + row0[i1] as f32 * wx;
+            let g0 = row0[i0 + 1] as f32 * wx0 + row0[i1 + 1] as f32 * wx;
+            let b0 = row0[i0 + 2] as f32 * wx0 + row0[i1 + 2] as f32 * wx;
+            let r1 = row1[i0] as f32 * wx0 + row1[i1] as f32 * wx;
+            let g1 = row1[i0 + 1] as f32 * wx0 + row1[i1 + 1] as f32 * wx;
+            let b1 = row1[i0 + 2] as f32 * wx0 + row1[i1 + 2] as f32 * wx;
+            *r_dst = r0 * wy0_s + r1 * wy1_s;
+            *g_dst = g0 * wy0_s + g1 * wy1_s;
+            *b_dst = b0 * wy0_s + b1 * wy1_s;
         }
     }
+}
+
+/// Bilinear resize RGB24 -> NCHW float32 normalized to [0.0, 1.0].
+pub fn resize_rgb_bilinear(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<f32> {
+    let mut out = Vec::new();
+    resize_rgb_bilinear_into(rgb, src_w, src_h, dst_w, dst_h, &mut out);
     out
 }
 
@@ -549,8 +621,9 @@ pub fn prepend_venv_cuda_to_path(project_root: &Path) {
         let _ = ep::cuda::preload_dylibs(None, Some(&torch_lib));
     }
     if ort_lib.is_dir() {
+        // Do not eagerly preload nvinfer_builder_resource_10.dll (~1.8 GB):
+        // TensorRT loads it on demand only when compiling an uncached engine.
         for dll in [
-            "nvinfer_builder_resource_10.dll",
             "nvinfer_10.dll",
             "nvinfer_plugin_10.dll",
             "nvonnxparser_10.dll",
@@ -674,23 +747,35 @@ pub struct PreparedInput {
     pub orig_h: u32,
 }
 
-pub fn prepare_input(
+pub fn prepare_input_into(
     rgb: &[u8],
     orig_w: u32,
     orig_h: u32,
     imgsz: u32,
     input_name: &str,
     _input_is_f16: bool,
+    mut buf: Vec<f32>,
 ) -> Result<PreparedInput> {
     let sz = imgsz.max(32);
-    let nchw_f32 = resize_rgb_bilinear(rgb, orig_w, orig_h, sz, sz);
+    resize_rgb_bilinear_into(rgb, orig_w, orig_h, sz, sz, &mut buf);
     Ok(PreparedInput {
         input_name: input_name.to_string(),
-        nchw_f32,
+        nchw_f32: buf,
         imgsz: sz,
         orig_w,
         orig_h,
     })
+}
+
+pub fn prepare_input(
+    rgb: &[u8],
+    orig_w: u32,
+    orig_h: u32,
+    imgsz: u32,
+    input_name: &str,
+    input_is_f16: bool,
+) -> Result<PreparedInput> {
+    prepare_input_into(rgb, orig_w, orig_h, imgsz, input_name, input_is_f16, Vec::new())
 }
 
 pub fn decode_predictions(
@@ -790,6 +875,8 @@ pub struct RtdetrDetector {
     input_name: String,
     input_is_f16: bool,
     dynamic_batch: bool,
+    input_f32_scratch: Vec<f32>,
+    input_f16_scratch: Vec<f16>,
     pub active_ep: String,
     pub model_path: PathBuf,
     pub cfg: DetectorConfig,
@@ -990,6 +1077,8 @@ impl RtdetrDetector {
             input_name,
             input_is_f16,
             dynamic_batch,
+            input_f32_scratch: Vec::new(),
+            input_f16_scratch: Vec::new(),
             active_ep,
             model_path,
             cfg,
@@ -997,11 +1086,19 @@ impl RtdetrDetector {
     }
 
     pub fn run_raw(&mut self, prep: PreparedInput) -> Result<(Vec<f32>, Vec<usize>)> {
-        let mut res = self.run_batch_raw(vec![prep])?;
+        self.run_raw_borrowed(&prep)
+    }
+
+    pub fn run_raw_borrowed(&mut self, prep: &PreparedInput) -> Result<(Vec<f32>, Vec<usize>)> {
+        let mut res = self.run_batch_raw_slice(std::slice::from_ref(prep))?;
         Ok(res.pop().expect("single item"))
     }
 
     pub fn run_batch_raw(&mut self, preps: Vec<PreparedInput>) -> Result<Vec<(Vec<f32>, Vec<usize>)>> {
+        self.run_batch_raw_slice(&preps)
+    }
+
+    pub fn run_batch_raw_slice(&mut self, preps: &[PreparedInput]) -> Result<Vec<(Vec<f32>, Vec<usize>)>> {
         let batch = preps.len();
         if batch == 0 {
             return Ok(Vec::new());
@@ -1009,34 +1106,51 @@ impl RtdetrDetector {
         if batch > 1 && !self.dynamic_batch {
             let mut out = Vec::with_capacity(batch);
             for p in preps {
-                out.push(self.run_raw(p)?);
+                out.push(self.run_raw_borrowed(p)?);
             }
             return Ok(out);
         }
 
         let sz = preps[0].imgsz as usize;
         let single_elems = 3 * sz * sz;
-        let in_name = preps[0].input_name.clone();
+        let in_name = preps[0].input_name.as_str();
 
         let outputs = if self.input_is_f16 {
-            let mut flat = Vec::with_capacity(batch * single_elems);
-            for p in &preps {
-                flat.extend(p.nchw_f32.iter().map(|&v| f16::from_f32(v)));
+            self.input_f16_scratch.clear();
+            let needed = batch * single_elems;
+            if self.input_f16_scratch.capacity() < needed {
+                self.input_f16_scratch
+                    .reserve(needed - self.input_f16_scratch.capacity());
             }
-            let tensor = Tensor::from_array(([batch, 3, sz, sz], flat))
-                .map_err(|e| anyhow::anyhow!("tensor from_array f16 failed: {e}"))?;
+            for p in preps {
+                self.input_f16_scratch
+                    .extend(p.nchw_f32.iter().map(|&v| f16::from_f32(v)));
+            }
+            let view = TensorRef::from_array_view(([batch, 3, sz, sz], self.input_f16_scratch.as_slice()))
+                .map_err(|e| anyhow::anyhow!("tensor view f16 failed: {e}"))?;
             self.session
-                .run(ort::inputs![in_name.as_str() => tensor])
+                .run(ort::inputs![in_name => view])
                 .map_err(|e| anyhow::anyhow!("ort run f16 failed: {e}"))?
-        } else {
-            let mut flat = Vec::with_capacity(batch * single_elems);
-            for p in &preps {
-                flat.extend_from_slice(&p.nchw_f32);
-            }
-            let tensor = Tensor::from_array(([batch, 3, sz, sz], flat))
-                .map_err(|e| anyhow::anyhow!("tensor from_array f32 failed: {e}"))?;
+        } else if batch == 1 {
+            let view = TensorRef::from_array_view(([1, 3, sz, sz], preps[0].nchw_f32.as_slice()))
+                .map_err(|e| anyhow::anyhow!("tensor view f32 failed: {e}"))?;
             self.session
-                .run(ort::inputs![in_name.as_str() => tensor])
+                .run(ort::inputs![in_name => view])
+                .map_err(|e| anyhow::anyhow!("ort run f32 failed: {e}"))?
+        } else {
+            self.input_f32_scratch.clear();
+            let needed = batch * single_elems;
+            if self.input_f32_scratch.capacity() < needed {
+                self.input_f32_scratch
+                    .reserve(needed - self.input_f32_scratch.capacity());
+            }
+            for p in preps {
+                self.input_f32_scratch.extend_from_slice(&p.nchw_f32);
+            }
+            let view = TensorRef::from_array_view(([batch, 3, sz, sz], self.input_f32_scratch.as_slice()))
+                .map_err(|e| anyhow::anyhow!("tensor view f32 failed: {e}"))?;
+            self.session
+                .run(ort::inputs![in_name => view])
                 .map_err(|e| anyhow::anyhow!("ort run f32 failed: {e}"))?
         };
 

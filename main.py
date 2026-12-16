@@ -91,13 +91,15 @@ def save_zones(config_path, zones, zone_cfgs):
         yaml.safe_dump(c, f, allow_unicode=True, sort_keys=False)
 
 
-def _seed_api_from_stats(stats):
+def _seed_api_from_stats(stats, allowed_ids=None):
     """Publish the restored snapshot before the first frame arrives.
 
     A camera still warming up (or offline) would otherwise show zeros on the
     dashboard until its worker publishes, hiding counts already on disk.
     """
     for node_id, node in stats.snapshot()["nodes"].items():
+        if allowed_ids is not None and node_id not in allowed_ids:
+            continue
         seed_node_data(node_id, {
             "motor": node["counts"]["motor"],
             "mobil": node["counts"]["mobil"],
@@ -1307,7 +1309,7 @@ def run(cfg, show=True, config_path=None, duration=None, debug=False,
     stats = StatsStore.from_config(cfg.get("persistence"))
     stats.load()
     register_stats_store(stats)
-    _seed_api_from_stats(stats)
+    _seed_api_from_stats(stats, allowed_ids={n["id"] for n in nodes})
     seed_counter(counter, stats.node(node_id))
 
     stop = threading.Event()
@@ -1441,7 +1443,7 @@ def run_multi(cfg, nodes, duration=None, debug=False,
     stats = StatsStore.from_config(cfg.get("persistence"))
     stats.load()
     register_stats_store(stats)
-    _seed_api_from_stats(stats)
+    _seed_api_from_stats(stats, allowed_ids={n["id"] for n in nodes})
 
     threading.Thread(
         target=uvicorn.run,
@@ -1594,6 +1596,9 @@ def run_multi(cfg, nodes, duration=None, debug=False,
         log.info("node %s updated in-place", node_id)
 
     for n in nodes:
+        if n.get("enabled", True) is False:
+            log.info("[%s] Inactive (enabled: false); skipping worker startup", n["id"])
+            continue
         _start_node(n)
     register_node_lifecycle_hooks(
         on_create=_start_node,

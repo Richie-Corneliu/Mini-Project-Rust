@@ -799,6 +799,9 @@ button {
 .status-pill.st-LANCAR, .status-pill.st-LIVE { background: var(--status-ok-bg); color: var(--status-ok); }
 .status-pill.st-PADAT, .status-pill.st-RECONNECTING { background: var(--status-warn-bg); color: var(--status-warn); }
 .status-pill.st-MACET, .status-pill.st-OFFLINE { background: var(--status-crit-bg); color: var(--status-crit); }
+.status-pill.st-NONAKTIF, .status-pill.st-INACTIVE { background: rgba(148, 163, 184, 0.16); color: var(--text-muted); }
+
+.menu-card.is-inactive, .dock-item.is-inactive { opacity: 0.58; }
 
 /* Floating macOS Camera Dock (Bottom Center) */
 .macos-dock {
@@ -873,6 +876,7 @@ button {
 .map-node-pin.st-PADAT { border-color: var(--status-warn); }
 .map-node-pin.st-MACET { border-color: var(--status-crit); }
 .map-node-pin.st-OFFLINE { border-color: var(--text-muted); opacity: 0.78; }
+.map-node-pin.st-NONAKTIF { border-color: var(--text-muted); opacity: 0.52; filter: grayscale(0.45); }
 
 .marker-hover-popup {
   position: fixed;
@@ -1926,6 +1930,10 @@ button {
   background: var(--accent-soft);
 }
 
+.crud-node-row.is-inactive {
+  opacity: 0.68;
+}
+
 .crud-node-select {
   background: none;
   border: none;
@@ -1938,6 +1946,30 @@ button {
 .crud-node-select strong { display: block; font-size: 12.5px; }
 .crud-node-select span { font-size: 10.5px; color: var(--text-muted); }
 
+.crud-node-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.crud-node-toggle {
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-pill);
+  color: var(--text-primary);
+  border-radius: 6px;
+  padding: 4px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.crud-node-toggle.is-inactive {
+  background: var(--status-ok-bg);
+  color: var(--status-ok);
+  border-color: transparent;
+}
+
 .crud-node-del {
   border: none;
   background: var(--status-crit-bg);
@@ -1946,6 +1978,28 @@ button {
   padding: 4px 7px;
   font-size: 11px;
   font-weight: 600;
+  cursor: pointer;
+}
+
+.crud-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r-xs);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-card);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.crud-toggle-row input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  margin: 0;
 }
 
 .crud-form {

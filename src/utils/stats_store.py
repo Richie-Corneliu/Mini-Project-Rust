@@ -557,6 +557,19 @@ class StatsStore:
             "nodes": {str(nid): normalize_node(n) for nid, n in raw_nodes.items()},
         }
 
+    def remove_node(self, node_id: str) -> bool:
+        """Remove a deleted node from today's in-memory snapshot and flush."""
+        removed = False
+        with self._lock:
+            nodes = self.state.get("nodes")
+            if isinstance(nodes, dict) and node_id in nodes:
+                nodes.pop(node_id, None)
+                self._dirty = True
+                removed = True
+        if removed:
+            self.maybe_save(force=True)
+        return removed
+
     # ------------------------------------------------------------------- disk
 
     def archive_path(self, date: str) -> Path:

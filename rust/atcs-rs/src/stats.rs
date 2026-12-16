@@ -455,6 +455,18 @@ impl DailyStatsStore {
         atomic_replace(&tmp, &self.stats_file)?;
         Ok(())
     }
+
+    pub fn remove_node_from_today(&self, node_id: &str) {
+        if !self.persist_enabled || !self.stats_file.is_file() {
+            return;
+        }
+        if let Some(mut doc) = Self::read_doc(&self.stats_file)
+            && doc.nodes.remove(node_id).is_some()
+            && let Err(e) = self.save_atomic(&doc)
+        {
+            tracing::warn!("Failed to purge removed node {node_id} from daily_stats: {e}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -96,7 +96,7 @@ Panel kontrol **`Smart ATCS`** juga menyediakan alat hitung manual (**`Manual Co
 
 Jika PC Server kantor diinginkan langsung menjalankan Smart ATCS secara otomatis setiap kali Windows login (berjalan di latar belakang):
 
-1. Buka folder `scripts\launcher\` di dalam direktori proyek (`e:\Semester 5\DISHUB\Hebat\scripts\launcher\`).
+1. Buka folder `scripts\launcher\` di dalam direktori proyek (`scripts\launcher\` pada root repositori Smart ATCS).
 2. Klik kanan file **`install_autostart.ps1`** -> pilih **Run with PowerShell** (atau jalankan lewat PowerShell: `powershell -ExecutionPolicy Bypass -File "scripts\launcher\install_autostart.ps1"`).
 3. Setelah PC menyala, buka ikon **`Smart ATCS`** di Desktop untuk melihat status yang sudah **`RUNNING`** (hijau) dan membuka Dashboard.
 4. Untuk menonaktifkan auto-start di kemudian hari, jalankan:

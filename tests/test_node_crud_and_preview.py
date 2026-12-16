@@ -135,7 +135,7 @@ def test_nodes_crud_endpoints_auth_and_lifecycle_hooks(monkeypatch, tmp_path):
         assert u2.json()["source_changed"] is True
         assert events[-1][2] is True
 
-        # DELETE shifts active focus if deleted node was focused
+        # DELETE shifts active focus and removes node from traffic-data
         client.post("/api/v1/set-focus/node_02", headers=hdr)
         assert srv.get_active_focus() == "node_02"
         d = client.delete("/api/v1/nodes/node_02", headers=hdr)
@@ -144,6 +144,21 @@ def test_nodes_crud_endpoints_auth_and_lifecycle_hooks(monkeypatch, tmp_path):
         assert d.json()["active_focus"] == "node_01"
         assert srv.get_active_focus() == "node_01"
         assert events[-1] == ("delete", "node_02")
+        assert "node_02" not in client.get("/api/v1/traffic-data").json()["nodes"]
+
+        # Toggle inactive and active on remaining node_01
+        t_off = client.post("/api/v1/nodes/node_01/toggle", headers=hdr, json={"enabled": False})
+        assert t_off.status_code == 200
+        assert t_off.json()["enabled"] is False
+        assert events[-1] == ("delete", "node_01")
+        td_off = client.get("/api/v1/traffic-data").json()["nodes"]["node_01"]
+        assert td_off["enabled"] is False
+        assert td_off["status"] == "NONAKTIF"
+        assert td_off["stream_status"] == "INACTIVE"
+        t_on = client.post("/api/v1/nodes/node_01/toggle", headers=hdr, json={"enabled": True})
+        assert t_on.status_code == 200
+        assert t_on.json()["enabled"] is True
+        assert events[-1][0:2] == ("update", "node_01")
 
         # Deleting missing node returns 404
         assert client.delete("/api/v1/nodes/node_02", headers=hdr).status_code == 404
