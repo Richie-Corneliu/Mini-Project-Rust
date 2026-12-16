@@ -426,3 +426,137 @@ def test_space_and_reset_lock_immediate_backend_baseline(monkeypatch, tmp_path):
     assert s.state == "IDLE"
     assert s.ai_baseline is None and s.ai_delta() == mc.zeros()
     assert s.ai_latest == {"motor": 1003, "mobil": 602, "truk_bus": 238}
+
+
+# ---- 7. per-zone manual counting & reporting ----------------------------
+
+def _node_02_multi_payload(
+    bri=(10, 4, 1),
+    stasiun=(20, 8, 2),
+):
+    return {
+        "nodes": {
+            "node_02": {
+                "nama": "Underpass",
+                "motor": bri[0] + stasiun[0],
+                "mobil": bri[1] + stasiun[1],
+                "truk": bri[2] + stasiun[2],
+                "zones": [
+                    {"id": "zone_1", "name": "museum BRI", "direction": "up", "color": "#22c55e"},
+                    {"id": "zone_2", "name": "Bundaran Stasiun", "direction": "down", "color": "#38bdf8"},
+                ],
+                "by_direction": {
+                    "museum BRI": {"motor": bri[0], "mobil": bri[1], "truk": bri[2]},
+                    "Bundaran Stasiun": {"motor": stasiun[0], "mobil": stasiun[1], "truk": stasiun[2]},
+                },
+            }
+        }
+    }
+
+
+def test_per_zone_ai_sync_mid_session_switching_and_totals(tmp_path):
+    s, clock = make_session(node_id="node_02", zone_name="museum BRI")
+    assert s.apply_payload(_node_02_multi_payload(bri=(10, 4, 1), stasiun=(20, 8, 2)))
+    assert s.active_zone == "museum BRI"
+    assert s.zone_names == ["museum BRI", "Bundaran Stasiun"]
+    assert s.ai_latest == {"motor": 10, "mobil": 4, "truk_bus": 1}
+    assert s.api_badge_text() == "API: ONLINE | ZONE: 15"
+
+    # SPACE captures baselines for EVERY zone simultaneously
+    assert handle_key(s, 32, tmp_path) is True
+    clock[0] += 30
+    assert s.apply_payload(_node_02_multi_payload(bri=(13, 5, 1), stasiun=(25, 10, 3)))
+
+    # Active zone delta only reflects museum BRI (+3 motor, +1 mobil, +0 truk)
+    assert s.ai_delta() == {"motor": 3, "mobil": 1, "truk_bus": 0}
+    handle_key(s, ord("q"), tmp_path)
+    handle_key(s, ord("q"), tmp_path)
+    handle_key(s, ord("q"), tmp_path)
+    handle_key(s, ord("w"), tmp_path)
+    assert s.manual_total == 4
+
+    # Switch to zone 2 via number shortcut '2' while RUNNING
+    assert handle_key(s, ord("2"), tmp_path) is True
+    assert s.active_zone == "Bundaran Stasiun"
+    assert s.ai_delta() == {"motor": 5, "mobil": 2, "truk_bus": 1}
+    assert s.manual_total == 0
+    handle_key(s, ord("q"), tmp_path)
+    assert s.manual_total == 1
+
+    # Switch to ALL via '0' -> sums both zones manually and compares against node total AI delta
+    assert handle_key(s, ord("0"), tmp_path) is True
+    assert s.active_zone is None
+    assert s.view_counts(None) == {"motor": 4, "mobil": 1, "bis/truk": 0}
+    assert s.all_zones_total == 5
+    assert s.ai_delta() == {"motor": 8, "mobil": 3, "truk_bus": 1}
+
+    # Cycle zone with 'z' wraps cleanly ALL -> museum BRI -> Bundaran Stasiun -> ALL
+    assert handle_key(s, ord("z"), tmp_path) is True
+    assert s.active_zone == "museum BRI"
+    assert handle_key(s, ord("z"), tmp_path) is True
+    assert s.active_zone == "Bundaran Stasiun"
+    assert handle_key(s, ord("Z"), tmp_path) is True
+    assert s.active_zone is None
+
+
+def test_zone_id_resolution_and_clickable_zone_tabs(tmp_path):
+    args = parse_args(["--node", "node_02", "--zone", "zone_1"])
+    assert args.zone == "zone_1"
+
+    s, _ = make_session(node_id="node_02", zone_name=args.zone)
+    # Pre-poll increment migrates to canonical zone name once payload resolves zone_1 -> museum BRI
+    s.increment("motor")
+    assert s.apply_payload(_node_02_multi_payload())
+    assert s.active_zone == "museum BRI"
+    assert s.view_counts("museum BRI")["motor"] == 1
+
+    img = render(s)
+    assert img.shape == (H, W, 3)
+    tabs = {payload: box for box, action, payload in mc.UI_REGIONS if action == "select_zone"}
+    assert None in tabs and "museum BRI" in tabs and "Bundaran Stasiun" in tabs
+
+    bx0, by0, _, _ = tabs["Bundaran Stasiun"]
+    assert mc.handle_click(s, bx0 + 5, by0 + 5, tmp_path) == "select_zone"
+    assert s.active_zone == "Bundaran Stasiun"
+
+    ax0, ay0, _, _ = tabs[None]
+    assert mc.handle_click(s, ax0 + 5, ay0 + 5, tmp_path) == "select_zone"
+    assert s.active_zone is None
+
+
+def test_save_report_per_zone_sanitized_and_markdown_breakdown(tmp_path):
+    s, clock = make_session(node_id="node_02", zone_name="museum BRI")
+    assert s.apply_payload(_node_02_multi_payload(bri=(5, 2, 0), stasiun=(10, 4, 1)))
+    s.start_session()
+    clock[0] += 60
+    assert s.apply_payload(_node_02_multi_payload(bri=(9, 4, 0), stasiun=(12, 5, 1)))
+    s.counts.update({"motor": 4, "mobil": 2, "bis/truk": 0})
+    s.select_zone("Bundaran Stasiun")
+    s.counts.update({"motor": 2, "mobil": 1, "bis/truk": 0})
+    s.select_zone("museum BRI")
+    s.stop_session()
+
+    json_path = s.save_report(tmp_path, stamp="20261215_105000", quiet=True)
+    assert json_path.name == "benchmark_node_02_museum_BRI_20261215_105000.json"
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    assert data["zone"] == "museum BRI"
+    assert data["manual_counts"] == {"motor": 4, "mobil": 2, "bis/truk": 0}
+    assert data["ai_delta"] == {"motor": 4, "mobil": 2, "truk_bus": 0}
+    assert set(data["by_zone"]) == {"museum BRI", "Bundaran Stasiun"}
+    assert data["by_zone"]["Bundaran Stasiun"]["manual_counts"] == {
+        "motor": 2, "mobil": 1, "bis/truk": 0
+    }
+    assert data["by_zone"]["Bundaran Stasiun"]["ai_delta"] == {
+        "motor": 2, "mobil": 1, "truk_bus": 0
+    }
+
+    md_text = json_path.with_suffix(".md").read_text(encoding="utf-8")
+    assert "- Zone: `museum BRI`" in md_text
+    assert "## Rincian Per Zona" in md_text
+    assert "#### Zona: Bundaran Stasiun" in md_text
+
+    # Adversarial path characters in zone name stay inside tmp_path
+    s_unsafe, _ = make_session(node_id="node_02", zone_name="../../evil/zone")
+    unsafe_path = s_unsafe.save_report(tmp_path, stamp="20261215_105001", quiet=True)
+    assert unsafe_path.resolve().parent == tmp_path.resolve()
+    assert unsafe_path.name == "benchmark_node_02_evil_zone_20261215_105001.json"

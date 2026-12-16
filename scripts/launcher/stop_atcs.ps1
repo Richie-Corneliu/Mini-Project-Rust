@@ -49,17 +49,17 @@ if (Test-Path $PidFile) {
     $parsedPid = 0
     if ($rawPid -and [int]::TryParse($rawPid.Trim(), [ref]$parsedPid)) {
         $p = Get-Process -Id $parsedPid -ErrorAction SilentlyContinue
-        if ($p -and ($p.ProcessName -like "python*")) {
+        if ($p -and (($p.ProcessName -like "python*") -or ($p.ProcessName -like "atcs-rs*"))) {
             [void]$trackedPids.Add($parsedPid)
         }
     }
 }
 
 try {
-    $procs = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue
+    $procs = Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe' OR Name='atcs-rs.exe'" -ErrorAction SilentlyContinue
     foreach ($proc in $procs) {
         $cmd = $proc.CommandLine
-        if ($cmd -and ($cmd -match "main\.py") -and ($cmd -match "--multi")) {
+        if (($proc.Name -eq "atcs-rs.exe") -or ($cmd -and ($cmd -match "main\.py") -and ($cmd -match "--multi"))) {
             [void]$trackedPids.Add([int]$proc.ProcessId)
         }
     }

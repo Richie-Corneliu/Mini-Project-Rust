@@ -1,5 +1,6 @@
 param(
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    [switch]$Simulate
 )
 
 $ErrorActionPreference = "Stop"
@@ -7,7 +8,11 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $HealthUrl = "http://127.0.0.1:8000/api/v1/traffic-data"
 $DashboardUrl = "http://127.0.0.1:8000"
-$PythonExe = Join-Path $ProjectRoot "env\Scripts\python.exe"
+$RustReleaseExe = Join-Path $ProjectRoot "rust\atcs-rs\target\release\atcs-rs.exe"
+$RustDebugExe = Join-Path $ProjectRoot "rust\atcs-rs\target\debug\atcs-rs.exe"
+$EnvPythonExe = Join-Path $ProjectRoot "env\Scripts\python.exe"
+$VenvPythonExe = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
+$PythonExe = if (Test-Path $EnvPythonExe) { $EnvPythonExe } else { $VenvPythonExe }
 $MainScript = Join-Path $ProjectRoot "main.py"
 $LogsDir = Join-Path $ProjectRoot "logs"
 $PidFile = Join-Path $LogsDir "atcs.pid"
@@ -60,7 +65,7 @@ if (Test-Path $PidFile) {
     $parsedPid = 0
     if ($rawPid -and [int]::TryParse($rawPid.Trim(), [ref]$parsedPid)) {
         $p = Get-Process -Id $parsedPid -ErrorAction SilentlyContinue
-        if ($p -and ($p.ProcessName -like "python*")) {
+        if ($p -and (($p.ProcessName -like "python*") -or ($p.ProcessName -like "atcs-rs*"))) {
             $existingProc = $p
         }
     }
@@ -71,25 +76,40 @@ if (Test-Path $PidFile) {
 
 $spawnedProc = $null
 if (-not $existingProc) {
-    if (-not (Test-Path $PythonExe)) {
-        Show-Notice -Message "Python environment tidak ditemukan di:`n$PythonExe`n`nPastikan folder env tersedia di direktori proyek." -Icon "Error"
-        exit 1
-    }
-    if (-not (Test-Path $MainScript)) {
-        Show-Notice -Message "File main.py tidak ditemukan di:`n$MainScript" -Icon "Error"
-        exit 1
-    }
     if (-not (Test-Path $LogsDir)) {
         New-Item -ItemType Directory -Path $LogsDir -Force | Out-Null
     }
 
-    $spawnedProc = Start-Process -FilePath $PythonExe `
-        -ArgumentList @("main.py", "--api", "--multi") `
-        -WorkingDirectory $ProjectRoot `
-        -WindowStyle Hidden `
-        -RedirectStandardOutput $StdoutLog `
-        -RedirectStandardError $StderrLog `
-        -PassThru
+    $RustExe = if (Test-Path $RustReleaseExe) { $RustReleaseExe } elseif (Test-Path $RustDebugExe) { $RustDebugExe } else { $null }
+    if ($RustExe) {
+        $argsList = @("--api", "--multi")
+        if ($Simulate) {
+            $argsList += "--simulate"
+        }
+        $spawnedProc = Start-Process -FilePath $RustExe `
+            -ArgumentList $argsList `
+            -WorkingDirectory $ProjectRoot `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $StdoutLog `
+            -RedirectStandardError $StderrLog `
+            -PassThru
+    } else {
+        if (-not (Test-Path $PythonExe)) {
+            Show-Notice -Message "Binary Rust (atcs-rs.exe) maupun Python environment tidak ditemukan di:`n$ProjectRoot" -Icon "Error"
+            exit 1
+        }
+        if (-not (Test-Path $MainScript)) {
+            Show-Notice -Message "File main.py tidak ditemukan di:`n$MainScript" -Icon "Error"
+            exit 1
+        }
+        $spawnedProc = Start-Process -FilePath $PythonExe `
+            -ArgumentList @("main.py", "--api", "--multi") `
+            -WorkingDirectory $ProjectRoot `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $StdoutLog `
+            -RedirectStandardError $StderrLog `
+            -PassThru
+    }
 
     Set-Content -Path $PidFile -Value $spawnedProc.Id -Encoding ASCII
 }

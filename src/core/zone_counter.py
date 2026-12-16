@@ -208,6 +208,58 @@ def _crosses_polygon(poly: np.ndarray, a, b) -> bool:
     return False
 
 
+def _validate_motion_mode(val) -> str:
+    if not isinstance(val, str) or val not in ("legacy", "stop_and_go"):
+        raise ValueError(f"invalid motion_mode: {val!r}")
+    return val
+
+
+def _validate_finite_float(
+    name: str,
+    val,
+    min_val: Optional[float] = 0.0,
+    max_val: Optional[float] = None,
+    min_inclusive: bool = True,
+) -> float:
+    if isinstance(val, (bool, np.bool_)):
+        raise ValueError(f"{name} must be float, got bool")
+    try:
+        f = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be finite float: {val!r}") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite: {val!r}")
+    if min_val is not None and ((f < min_val) if min_inclusive else (f <= min_val)):
+        op = ">=" if min_inclusive else ">"
+        raise ValueError(f"{name} must be {op} {min_val}: {f}")
+    if max_val is not None and f > max_val:
+        raise ValueError(f"{name} must be <= {max_val}: {f}")
+    return f
+
+
+def _validate_int_range(name: str, val, min_val: int, max_val: int) -> int:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
+        raise ValueError(f"{name} must be int, got {type(val).__name__}")
+    iv = int(val)
+    if not min_val <= iv <= max_val:
+        raise ValueError(f"{name} must be in [{min_val}, {max_val}]: {iv}")
+    return iv
+
+
+def _bbox_iou(
+    a: Tuple[float, float, float, float],
+    b: Tuple[float, float, float, float],
+) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    return inter / max(area_a + area_b - inter, 1e-6)
+
+
 class ZoneCounter:
     CLASS_WINDOW = 15    # frames of class history for the crossing vote
     TRAIL_LEN = 30       # debug trajectory tail length
@@ -233,6 +285,7 @@ class ZoneCounter:
     TRUCK_PROMOTE_MAX_ASPECT = 2.0
     TRUCK_CONFIRM_FRAMES = 5
     TRUCK_FAST_TRACK_FRAMES = 2
+    MAX_STATIONARY_LOCKS_PER_ZONE = 256
 
     def __init__(self, zones: List[Union[sv.PolygonZone, dict]],
                  class_labels: Optional[Dict[int, str]] = None,
@@ -263,7 +316,20 @@ class ZoneCounter:
                  y_ref_far: Optional[float] = None,
                  y_ref_mid: Optional[float] = None,
                  y_ref_near: Optional[float] = None,
-                 debug: bool = False):
+                 debug: bool = False,
+                 motion_mode: str = "legacy",
+                 motion_window_frames: int = 5,
+                 stop_speed_px: float = 1.5,
+                 stop_frames: int = 10,
+                 resume_displacement_px: float = 22.0,
+                 creep_displacement_px: float = 45.0,
+                 resume_frames: int = 3,
+                 move_step_px: float = 2.0,
+                 stationary_lock_iou: float = 0.5,
+                 stationary_lock_clear_frames: int = 15,
+                 allow_overtake_cross_zone: bool = True,
+                 overtake_max_dist_px: Optional[float] = None,
+                 cabin_rel_speed_px: float = 3.0):
         from trackers import CBIoUTracker
 
         self.zones: List[sv.PolygonZone] = []
@@ -281,7 +347,32 @@ class ZoneCounter:
         self.class_labels = class_labels or {}
         self.dedup_cooldown = float(dedup_cooldown_sec)
         self.dedup_r2 = float(dedup_radius_px) ** 2
-        self.min_disp2 = float(min_displacement_px) ** 2
+        self._min_disp_px = float(min_displacement_px)
+        self.min_disp2 = self._min_disp_px ** 2
+        self.motion_mode = _validate_motion_mode(motion_mode)
+        self.motion_window_frames = _validate_int_range("motion_window_frames", motion_window_frames, 2, 60)
+        self.stop_speed_px = _validate_finite_float("stop_speed_px", stop_speed_px, min_val=0.0)
+        self.stop_frames = _validate_int_range("stop_frames", stop_frames, 1, 600)
+        self.resume_displacement_px = _validate_finite_float(
+            "resume_displacement_px", resume_displacement_px, min_val=0.0
+        )
+        self.creep_displacement_px = _validate_finite_float(
+            "creep_displacement_px", creep_displacement_px, min_val=0.0
+        )
+        self.resume_frames = _validate_int_range("resume_frames", resume_frames, 1, 60)
+        self.move_step_px = _validate_finite_float("move_step_px", move_step_px, min_val=0.0)
+        self.stationary_lock_iou = _validate_finite_float(
+            "stationary_lock_iou", stationary_lock_iou, min_val=0.0, max_val=1.0, min_inclusive=False
+        )
+        self.stationary_lock_clear_frames = _validate_int_range(
+            "stationary_lock_clear_frames", stationary_lock_clear_frames, 1, 600
+        )
+        self.allow_overtake_cross_zone = bool(allow_overtake_cross_zone)
+        self.overtake_max_dist_px = (
+            None if overtake_max_dist_px is None
+            else _validate_finite_float("overtake_max_dist_px", overtake_max_dist_px, min_val=0.0)
+        )
+        self.cabin_rel_speed_px = _validate_finite_float("cabin_rel_speed_px", cabin_rel_speed_px, min_val=0.0)
         self.class_window = int(class_window)
         self.motor_lock_frames = int(motor_lock_frames)
         self.motor_flip_frames = int(motor_flip_frames)
@@ -375,10 +466,19 @@ class ZoneCounter:
         self._frame_idx = 0            # monotonic frame clock, gaps included
         self._born_frame = {}          # tid -> _frame_idx first seen anywhere
         self._birth_centroid = {}      # tid -> centroid on that first frame
+        self._birth_box = {}           # tid -> bbox on that first frame
         self._last_seen_frame = {}     # tid -> _frame_idx last seen
         self._last_centroid = {}       # tid -> last known centroid
         self._zone_ghost = [dict() for _ in self.zones]    # zi -> {old_tid: centroid}
         self.ghost_handovers = 0
+        self._pos_hist: Dict[int, deque] = {}
+        self._motion_state: Dict[int, str] = {}
+        self._stop_streak: Dict[int, int] = {}
+        self._stop_anchor: Dict[int, Tuple[float, float]] = {}
+        self._was_stationary: set = set()
+        self._resume_streak: Dict[int, int] = {}
+        self._cabin_deferred_tids: set = set()
+        self._stationary_locks: List[Dict[int, dict]] = [dict() for _ in self.zones]
         # no separate _last_centroid: self._prev already is the last centroid,
         # and a ghost keeps the last IN-ZONE one in _zone_ghost.
 
@@ -561,6 +661,75 @@ class ZoneCounter:
             self.scale_far, self.scale_near,
         )
 
+    def _linear_perspective_scale(self, y2: float) -> float:
+        return math.sqrt(max(0.01, self._perspective_scale(y2)))
+
+    def _pos_hist_maxlen(self) -> int:
+        return max(self.motion_window_frames + 1, 10)
+
+    def _update_track_motion(
+        self,
+        tid: int,
+        pt: Tuple[float, float],
+        prev: Optional[Tuple[float, float]],
+        prev_seen: Optional[int],
+        lin_scale: float,
+    ) -> None:
+        hist = self._pos_hist.setdefault(tid, deque(maxlen=self._pos_hist_maxlen()))
+        hist.append(pt)
+        state = self._motion_state.setdefault(tid, "unknown")
+        if prev is None or prev_seen is None or len(hist) < 2:
+            self._stop_streak.setdefault(tid, 0)
+            self._resume_streak.setdefault(tid, 0)
+            return
+
+        dt_f = max(1, self._frame_idx - prev_seen)
+        step_dx = pt[0] - prev[0]
+        step_dy = pt[1] - prev[1]
+        step_speed = math.hypot(step_dx, step_dy) / dt_f
+
+        win_span = min(len(hist) - 1, self.motion_window_frames)
+        ref_pt = hist[-1 - win_span]
+        win_speed = math.hypot(pt[0] - ref_pt[0], pt[1] - ref_pt[1]) / win_span
+
+        stop_thr = self.stop_speed_px * lin_scale
+        resume_disp_thr = self.resume_displacement_px * lin_scale
+        creep_disp_thr = self.creep_displacement_px * lin_scale
+        move_step_thr = self.move_step_px * lin_scale
+        min_disp_thr = self._min_disp_px * lin_scale
+        is_slow = (win_speed < stop_thr) and (step_speed < max(stop_thr * 1.5, move_step_thr))
+
+        if state in ("unknown", "moving"):
+            if is_slow:
+                streak = self._stop_streak.get(tid, 0) + 1
+                self._stop_streak[tid] = streak
+                if streak >= self.stop_frames:
+                    self._motion_state[tid] = "stationary"
+                    self._was_stationary.add(tid)
+                    self._stop_anchor[tid] = pt
+                    self._resume_streak[tid] = 0
+            else:
+                self._stop_streak[tid] = 0
+                if state == "unknown":
+                    sx, sy = self._start.get(tid, pt)
+                    if math.hypot(pt[0] - sx, pt[1] - sy) >= min_disp_thr:
+                        self._motion_state[tid] = "moving"
+        elif state == "stationary":
+            ax, ay = self._stop_anchor.get(tid, pt)
+            anchor_dx = pt[0] - ax
+            anchor_dy = pt[1] - ay
+            anchor_dist = math.hypot(anchor_dx, anchor_dy)
+            aligned = (step_dx * anchor_dx + step_dy * anchor_dy) > 0.0
+            if step_speed >= move_step_thr and aligned:
+                self._resume_streak[tid] = self._resume_streak.get(tid, 0) + 1
+            else:
+                self._resume_streak[tid] = 0
+            if (anchor_dist >= resume_disp_thr and self._resume_streak[tid] >= self.resume_frames) or (
+                anchor_dist >= creep_disp_thr
+            ):
+                self._motion_state[tid] = "moving"
+                self._stop_streak[tid] = 0
+
     def _effective_truck_min_area(self, y2: float) -> float:
         return self.truck_min_area * self._perspective_scale(y2)
 
@@ -583,13 +752,76 @@ class ZoneCounter:
         scale_far: Optional[float] = None,
         scale_near: Optional[float] = None,
         min_track_frames: Optional[int] = None,
+        motion_mode: Optional[str] = None,
+        motion_window_frames: Optional[int] = None,
+        stop_speed_px: Optional[float] = None,
+        stop_frames: Optional[int] = None,
+        resume_displacement_px: Optional[float] = None,
+        creep_displacement_px: Optional[float] = None,
+        resume_frames: Optional[int] = None,
+        move_step_px: Optional[float] = None,
+        stationary_lock_iou: Optional[float] = None,
+        stationary_lock_clear_frames: Optional[int] = None,
+        allow_overtake_cross_zone: Optional[bool] = None,
+        overtake_max_dist_px=...,
+        cabin_rel_speed_px: Optional[float] = None,
     ) -> None:
         """Apply hot-reloaded YAML thresholds in place without dropping latches."""
         if allowed_directions is not ...:
             _normalize_directions(allowed_directions)
+        new_motion_mode = _validate_motion_mode(motion_mode) if motion_mode is not None else None
+        new_win = (
+            _validate_int_range("motion_window_frames", motion_window_frames, 2, 60)
+            if motion_window_frames is not None else None
+        )
+        new_stop_speed = (
+            _validate_finite_float("stop_speed_px", stop_speed_px, min_val=0.0)
+            if stop_speed_px is not None else None
+        )
+        new_stop_frames = (
+            _validate_int_range("stop_frames", stop_frames, 1, 600)
+            if stop_frames is not None else None
+        )
+        new_resume_disp = (
+            _validate_finite_float("resume_displacement_px", resume_displacement_px, min_val=0.0)
+            if resume_displacement_px is not None else None
+        )
+        new_creep_disp = (
+            _validate_finite_float("creep_displacement_px", creep_displacement_px, min_val=0.0)
+            if creep_displacement_px is not None else None
+        )
+        new_resume_frames = (
+            _validate_int_range("resume_frames", resume_frames, 1, 60)
+            if resume_frames is not None else None
+        )
+        new_move_step = (
+            _validate_finite_float("move_step_px", move_step_px, min_val=0.0)
+            if move_step_px is not None else None
+        )
+        new_lock_iou = (
+            _validate_finite_float(
+                "stationary_lock_iou", stationary_lock_iou, min_val=0.0, max_val=1.0, min_inclusive=False
+            )
+            if stationary_lock_iou is not None else None
+        )
+        new_lock_clear = (
+            _validate_int_range("stationary_lock_clear_frames", stationary_lock_clear_frames, 1, 600)
+            if stationary_lock_clear_frames is not None else None
+        )
+        new_overtake_cap = ...
+        if overtake_max_dist_px is not ...:
+            new_overtake_cap = (
+                None if overtake_max_dist_px is None
+                else _validate_finite_float("overtake_max_dist_px", overtake_max_dist_px, min_val=0.0)
+            )
+        new_cabin_rel = (
+            _validate_finite_float("cabin_rel_speed_px", cabin_rel_speed_px, min_val=0.0)
+            if cabin_rel_speed_px is not None else None
+        )
         with self._zone_lock:
             if min_displacement_px is not None:
-                self.min_disp2 = float(min_displacement_px) ** 2
+                self._min_disp_px = float(min_displacement_px)
+                self.min_disp2 = self._min_disp_px ** 2
             if allowed_directions is not ...:
                 self.allowed_directions = allowed_directions
             if flow_max_angle_deg is not None:
@@ -614,6 +846,36 @@ class ZoneCounter:
                 self.scale_near = float(scale_near)
             if min_track_frames is not None:
                 self.min_track_frames = max(1, int(min_track_frames))
+            if new_motion_mode is not None:
+                self.motion_mode = new_motion_mode
+            if new_win is not None:
+                self.motion_window_frames = new_win
+                new_maxlen = self._pos_hist_maxlen()
+                for tid, dq in list(self._pos_hist.items()):
+                    if dq.maxlen != new_maxlen:
+                        self._pos_hist[tid] = deque(dq, maxlen=new_maxlen)
+            if new_stop_speed is not None:
+                self.stop_speed_px = new_stop_speed
+            if new_stop_frames is not None:
+                self.stop_frames = new_stop_frames
+            if new_resume_disp is not None:
+                self.resume_displacement_px = new_resume_disp
+            if new_creep_disp is not None:
+                self.creep_displacement_px = new_creep_disp
+            if new_resume_frames is not None:
+                self.resume_frames = new_resume_frames
+            if new_move_step is not None:
+                self.move_step_px = new_move_step
+            if new_lock_iou is not None:
+                self.stationary_lock_iou = new_lock_iou
+            if new_lock_clear is not None:
+                self.stationary_lock_clear_frames = new_lock_clear
+            if allow_overtake_cross_zone is not None:
+                self.allow_overtake_cross_zone = bool(allow_overtake_cross_zone)
+            if new_overtake_cap is not ...:
+                self.overtake_max_dist_px = new_overtake_cap
+            if new_cabin_rel is not None:
+                self.cabin_rel_speed_px = new_cabin_rel
             if allowed_directions is not ... or flow_max_angle_deg is not None:
                 self._rebuild_direction_cache()
 
@@ -662,32 +924,32 @@ class ZoneCounter:
                     "total": self.total,
                     "frames": self.n_frames}
 
-    def _is_direction_allowed(self, dx: float, dy: float, zone_idx: int = 0) -> bool:
-        """True if movement (dx, dy) aligns within flow_max_angle_deg of allowed flows."""
+    def _zone_direction_spec(self, zone_idx: int) -> Tuple[List[Tuple[float, float]], float]:
         if 0 <= zone_idx < len(self._cached_zone_dirs):
             raw_dirs, angle = self._raw_zone_direction_spec(zone_idx)
             cached_raw, cached_angle = self._cached_zone_dir_keys[zone_idx]
             if raw_dirs is cached_raw and angle == cached_angle:
-                target_dirs = self._cached_zone_dirs[zone_idx]
-                cos_thr = self._cached_zone_cos_thr[zone_idx]
-            else:
-                target_dirs = _normalize_directions(raw_dirs)
-                cos_thr = math.cos(math.radians(angle))
-                self._cached_zone_dirs[zone_idx] = target_dirs
-                self._cached_zone_cos_thr[zone_idx] = cos_thr
-                self._cached_zone_dir_keys[zone_idx] = (raw_dirs, angle)
-        else:
-            angle = float(self.flow_max_angle_deg)
-            cached_raw, cached_angle = self._cached_default_dir_key
-            if self.allowed_directions is cached_raw and angle == cached_angle:
-                target_dirs = self._cached_default_dirs
-                cos_thr = self._cached_default_cos_thr
-            else:
-                target_dirs = _normalize_directions(self.allowed_directions)
-                cos_thr = math.cos(math.radians(angle))
-                self._cached_default_dirs = target_dirs
-                self._cached_default_cos_thr = cos_thr
-                self._cached_default_dir_key = (self.allowed_directions, angle)
+                return self._cached_zone_dirs[zone_idx], self._cached_zone_cos_thr[zone_idx]
+            target_dirs = _normalize_directions(raw_dirs)
+            cos_thr = math.cos(math.radians(angle))
+            self._cached_zone_dirs[zone_idx] = target_dirs
+            self._cached_zone_cos_thr[zone_idx] = cos_thr
+            self._cached_zone_dir_keys[zone_idx] = (raw_dirs, angle)
+            return target_dirs, cos_thr
+        angle = float(self.flow_max_angle_deg)
+        cached_raw, cached_angle = self._cached_default_dir_key
+        if self.allowed_directions is cached_raw and angle == cached_angle:
+            return self._cached_default_dirs, self._cached_default_cos_thr
+        target_dirs = _normalize_directions(self.allowed_directions)
+        cos_thr = math.cos(math.radians(angle))
+        self._cached_default_dirs = target_dirs
+        self._cached_default_cos_thr = cos_thr
+        self._cached_default_dir_key = (self.allowed_directions, angle)
+        return target_dirs, cos_thr
+
+    def _is_direction_allowed(self, dx: float, dy: float, zone_idx: int = 0) -> bool:
+        """True if movement (dx, dy) aligns within flow_max_angle_deg of allowed flows."""
+        target_dirs, cos_thr = self._zone_direction_spec(zone_idx)
         if not target_dirs:
             return True
         norm = math.hypot(dx, dy)
@@ -816,8 +1078,12 @@ class ZoneCounter:
             recent.pop(old, None)
         x1, y1, x2, y2 = bbox
         area_new = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+        born = self._born_frame.get(tid)
         for old, ent in recent.items():
             if old == tid or old in live or ent["group"] != group:
+                continue
+            # Strict < allows same-frame coexistence splits while rejecting pre-existing overtakers.
+            if born is not None and born < ent["frame_idx"]:
                 continue
             missed = max(0, self._frame_idx - ent["frame_idx"])
             ox1, oy1, ox2, oy2 = ent["bbox"]
@@ -947,11 +1213,324 @@ class ZoneCounter:
             self._start[new] = self._start[old]
         if old in self._last_valid_dir:
             self._last_valid_dir.setdefault(new, self._last_valid_dir[old])
+        oh_pos = self._pos_hist.get(old)
+        if oh_pos:
+            own_pos = list(self._pos_hist.get(new) or ())
+            self._pos_hist[new] = deque(
+                list(oh_pos) + own_pos, maxlen=self._pos_hist_maxlen()
+            )
+        if old in self._birth_box:
+            self._birth_box.setdefault(new, self._birth_box[old])
+        if old in self._was_stationary:
+            self._was_stationary.add(new)
+        if old in self._cabin_deferred_tids:
+            self._cabin_deferred_tids.add(new)
+        if old in self._motion_state and self._motion_state.get(new, "unknown") == "unknown":
+            self._motion_state[new] = self._motion_state[old]
+            if old in self._stop_streak:
+                self._stop_streak[new] = self._stop_streak[old]
+            if old in self._stop_anchor:
+                self._stop_anchor[new] = self._stop_anchor[old]
+            if old in self._resume_streak:
+                self._resume_streak[new] = self._resume_streak[old]
         self._age[new] = self._age.get(new, 0) + self._age.get(old, 0)
         if count_as_suppressed:
             self.suppressed += 1
         else:
             self.ghost_handovers += 1
+
+    def _record_stationary_lock(
+        self,
+        zi: int,
+        tid: int,
+        bbox: Tuple[float, float, float, float],
+        group: str,
+        label: str,
+    ) -> None:
+        locks = self._stationary_locks[zi]
+        if tid not in locks and len(locks) >= self.MAX_STATIONARY_LOCKS_PER_ZONE:
+            oldest = min(locks, key=lambda k: locks[k]["last_alive_frame"])
+            locks.pop(oldest, None)
+        locks[tid] = {
+            "bbox": bbox,
+            "group": group,
+            "label": label,
+            "last_alive_frame": self._frame_idx,
+            "last_seen_frame": self._frame_idx,
+        }
+
+    def _refresh_stationary_locks(
+        self,
+        live: set,
+        live_boxes: Dict[int, Tuple[float, float, float, float]],
+    ) -> None:
+        if self.motion_mode != "stop_and_go":
+            return
+        det_boxes = list(live_boxes.values())
+        for locks in self._stationary_locks:
+            for old_tid in list(locks):
+                lock = locks[old_tid]
+                if old_tid in live:
+                    cur_box = live_boxes[old_tid]
+                    state = self._motion_state.get(old_tid)
+                    if state == "stationary":
+                        lock["bbox"] = cur_box
+                        lock["last_alive_frame"] = self._frame_idx
+                        lock["last_seen_frame"] = self._frame_idx
+                    elif state == "moving" and _bbox_iou(cur_box, lock["bbox"]) < self.stationary_lock_iou:
+                        locks.pop(old_tid, None)
+                else:
+                    if any(_bbox_iou(b, lock["bbox"]) >= self.stationary_lock_iou for b in det_boxes):
+                        lock["last_alive_frame"] = self._frame_idx
+                    elif self._frame_idx - lock["last_alive_frame"] > self.stationary_lock_clear_frames:
+                        locks.pop(old_tid, None)
+
+    def _match_stationary_lock(
+        self,
+        zi: int,
+        tid: int,
+        group: str,
+        pt: Tuple[float, float],
+        live: set,
+    ) -> Optional[int]:
+        locks = self._stationary_locks[zi]
+        if not locks:
+            return None
+        born = self._born_frame.get(tid)
+        if born is None:
+            return None
+        birth_pt = self._birth_centroid.get(tid, pt)
+        birth_box = self._birth_box.get(tid)
+        for old_tid, lock in locks.items():
+            if old_tid == tid or old_tid in live or lock["group"] != group:
+                continue
+            if born <= lock["last_seen_frame"]:
+                continue
+            bx1, by1, bx2, by2 = lock["bbox"]
+            inside_lock = (bx1 <= birth_pt[0] <= bx2 and by1 <= birth_pt[1] <= by2)
+            iou_match = (
+                birth_box is not None
+                and _bbox_iou(birth_box, lock["bbox"]) >= self.stationary_lock_iou
+            )
+            if inside_lock or iou_match:
+                return old_tid
+        return None
+
+    def _resolve_direction_vector(
+        self,
+        tid: int,
+        pt: Tuple[float, float],
+        sx: float,
+        sy: float,
+        zi: int,
+        lin_scale: float,
+        still_escaped: bool = False,
+    ) -> Tuple[bool, float, float]:
+        if self.motion_mode == "stop_and_go" and tid in self._stop_anchor:
+            ax, ay = self._stop_anchor[tid]
+            dir_dx, dir_dy = pt[0] - ax, pt[1] - ay
+        else:
+            dir_dx, dir_dy = pt[0] - sx, pt[1] - sy
+            if still_escaped and math.hypot(dir_dx, dir_dy) <= 1e-9 and tid in self._last_valid_dir:
+                dir_dx, dir_dy = self._last_valid_dir[tid]
+        if self._is_direction_allowed(dir_dx, dir_dy, zi):
+            return True, dir_dx, dir_dy
+        if self.motion_mode == "stop_and_go":
+            hist = self._pos_hist.get(tid)
+            if hist and len(hist) >= 2:
+                wx = pt[0] - hist[0][0]
+                wy = pt[1] - hist[0][1]
+                if math.hypot(wx, wy) >= self._min_disp_px * lin_scale:
+                    if self._is_direction_allowed(wx, wy, zi):
+                        return True, wx, wy
+        return False, dir_dx, dir_dy
+
+    def _find_overtake_zone(
+        self,
+        tid: int,
+        pt: Tuple[float, float],
+        fallback_dx: float,
+        fallback_dy: float,
+        rejected_zis: set,
+        lin_scale: float,
+        contours: List[np.ndarray],
+    ) -> Optional[int]:
+        dx, dy = fallback_dx, fallback_dy
+        hist = self._pos_hist.get(tid)
+        if hist and len(hist) >= 2:
+            wx = pt[0] - hist[0][0]
+            wy = pt[1] - hist[0][1]
+            if math.hypot(wx, wy) >= self._min_disp_px * lin_scale:
+                dx, dy = wx, wy
+        norm = math.hypot(dx, dy)
+        if norm <= 1e-9:
+            return None
+        ux, uy = dx / norm, dy / norm
+        best_zj = None
+        best_score = None
+        for zj, contour in enumerate(contours):
+            if zj in rejected_zis or tid in self._counted[zj]:
+                continue
+            target_dirs, cos_thr = self._zone_direction_spec(zj)
+            if not target_dirs:
+                continue
+            cos_align = max(ux * vx + uy * vy for vx, vy in target_dirs)
+            if cos_align < cos_thr:
+                continue
+            dist_to_poly = max(0.0, -float(cv2.pointPolygonTest(contour, pt, True)))
+            if self.overtake_max_dist_px is not None and dist_to_poly > self.overtake_max_dist_px:
+                continue
+            score = (cos_align, -dist_to_poly)
+            if best_score is None or score > best_score:
+                best_score = score
+                best_zj = zj
+        return best_zj
+
+    def _handle_counted_in_zone(
+        self,
+        zi: int,
+        tid: int,
+        cls: int,
+        conf: float,
+        pt: Tuple[float, float],
+        bbox: Tuple[float, float, float, float],
+        in_zone: bool,
+        now: float,
+        events: list,
+    ) -> None:
+        if not (tid in self.counted_id_class[zi] and in_zone):
+            return
+        self._zone_ghost[zi][tid] = pt
+        re = self._reattribute(
+            zi, tid, self._resolved_class(tid, cls), conf, pt[0], pt[1], now
+        )
+        if re is not None:
+            events.append(re)
+        label = self.counted_id_class[zi][tid]
+        group = self._class_group(label)
+        self._record_counted_track(zi, tid, group, bbox, now)
+        if self.motion_mode == "stop_and_go":
+            state = self._motion_state.get(tid)
+            if state == "stationary":
+                self._record_stationary_lock(zi, tid, bbox, group, label)
+            elif state == "moving" and tid in self._stationary_locks[zi]:
+                if _bbox_iou(bbox, self._stationary_locks[zi][tid]["bbox"]) < self.stationary_lock_iou:
+                    self._stationary_locks[zi].pop(tid, None)
+
+    def _try_accept_count(
+        self,
+        zi: int,
+        i: int,
+        tid: int,
+        cls: int,
+        conf: float,
+        pt: Tuple[float, float],
+        bbox: Tuple[float, float, float, float],
+        sx: float,
+        sy: float,
+        lin_scale: float,
+        live: set,
+        now: float,
+        dets: sv.Detections,
+        truck_boxes: list,
+        flags,
+        car_demoted,
+        ghost: Optional[int],
+        events: list,
+    ) -> str:
+        vote = self._resolved_class(tid, cls)
+        cabin_box = (
+            vote == self.CAR_CLS
+            or (car_demoted is not None and bool(car_demoted[i]))
+        )
+        if cabin_box and truck_boxes and not (flags is not None and bool(flags[i])):
+            if self.motion_mode == "stop_and_go":
+                cvx, cvy = self._vel.get(tid, (0.0, 0.0))
+                rel_thr = self.cabin_rel_speed_px * lin_scale
+                other_trucks = [
+                    box for j, box, t_tid in truck_boxes
+                    if j != i and math.hypot(
+                        cvx - self._vel.get(t_tid, (0.0, 0.0))[0],
+                        cvy - self._vel.get(t_tid, (0.0, 0.0))[1],
+                    ) < rel_thr
+                ]
+            else:
+                other_trucks = [box for j, box, _ in truck_boxes if j != i]
+            if other_trucks and self._inside_truck(
+                dets.xyxy[i], other_trucks, self.cabin_iou, self.cabin_area_ratio
+            ):
+                if self.motion_mode == "stop_and_go":
+                    if tid not in self._cabin_deferred_tids:
+                        self._cabin_deferred_tids.add(tid)
+                        self.suppressed_cabin += 1
+                    return "deferred"
+                self._counted[zi].add(tid)
+                self._counted_track_zone[tid] = zi
+                self.suppressed_cabin += 1
+                return "suppressed"
+
+        if self.motion_mode == "stop_and_go":
+            trusted = self._age[tid] >= self.STABLE_FRAMES and (
+                conf >= self.STABLE_CONF
+                or (
+                    self._motion_state.get(tid) == "moving"
+                    and math.hypot(pt[0] - sx, pt[1] - sy) >= self.resume_displacement_px * lin_scale
+                )
+            )
+        else:
+            trusted = self._age[tid] >= self.STABLE_FRAMES and conf >= self.STABLE_CONF
+        if not trusted and self._is_jitter_duplicate(zi, pt, now):
+            if self.motion_mode == "stop_and_go":
+                return "deferred"
+            self._counted[zi].add(tid)
+            self._counted_track_zone[tid] = zi
+            self.suppressed += 1
+            for old in [
+                o for o, (ox, oy) in self._zone_ghost[zi].items()
+                if (ox - pt[0]) ** 2 + (oy - pt[1]) ** 2 <= self.dedup_r2
+            ]:
+                self._zone_ghost[zi].pop(old, None)
+            return "suppressed"
+
+        if ghost is not None:
+            self._handover(zi, ghost, tid)
+            return "handover"
+
+        group = self._class_group(vote)
+        dup_old = self._match_vanished_track(zi, tid, group, bbox, pt, live, now)
+        if dup_old is not None:
+            self._handover(zi, dup_old, tid, count_as_suppressed=True)
+            return "handover"
+
+        self._counted[zi].add(tid)
+        self._counted_track_zone[tid] = zi
+        label = self._label(vote)
+        self.counted_id_class[zi][tid] = label
+        self._recent[zi].append((now, pt[0], pt[1]))
+        self._record_counted_track(zi, tid, group, bbox, now)
+        self.total += 1
+        self.total_by_class[label] += 1
+        meta = self._zone_meta_for(zi)
+        zname = meta["name"]
+        dkey = _dir_bucket_key(label)
+        db = self.counts_by_direction.setdefault(zname, {"motor": 0, "mobil": 0, "truk": 0})
+        if dkey in db:
+            db[dkey] += 1
+        events.append({
+            "zone": zi,
+            "zone_id": meta["id"],
+            "zone_name": zname,
+            "zone_direction": meta["direction"],
+            "track_id": tid,
+            "class_id": vote,
+            "class_name": label,
+            "confidence": conf,
+            "cx": pt[0],
+            "cy": pt[1],
+            "t": now,
+            "was_stationary": tid in self._was_stationary,
+        })
+        return "accepted"
 
     def _prune_stale_tracks(self) -> None:
         """Drop expired ghosts/recent tracks and prune stale track state every 100 frames."""
@@ -965,6 +1544,12 @@ class ZoneCounter:
                     for old in [o for o, ent in recent.items()
                                 if self._last_now - ent["t"] > self.recent_track_ttl_sec]:
                         recent.pop(old, None)
+            for locks in self._stationary_locks:
+                for old_tid in [
+                    o for o, lock in locks.items()
+                    if self._frame_idx - lock["last_alive_frame"] > self.stationary_lock_clear_frames
+                ]:
+                    locks.pop(old_tid, None)
             if self._frame_idx % 100 != 0:
                 return
             stale_cutoff = self._frame_idx - max(self.max_stale_frames, self.ghost_ttl_frames * 3)
@@ -992,8 +1577,16 @@ class ZoneCounter:
                 self._missing.pop(tid, None)
                 self._born_frame.pop(tid, None)
                 self._birth_centroid.pop(tid, None)
+                self._birth_box.pop(tid, None)
                 self._last_seen_frame.pop(tid, None)
                 self._last_centroid.pop(tid, None)
+                self._pos_hist.pop(tid, None)
+                self._motion_state.pop(tid, None)
+                self._stop_streak.pop(tid, None)
+                self._stop_anchor.pop(tid, None)
+                self._was_stationary.discard(tid)
+                self._resume_streak.pop(tid, None)
+                self._cabin_deferred_tids.discard(tid)
                 self._counted_track_zone.pop(tid, None)
                 for zi in range(len(self.zones)):
                     self._counted[zi].discard(tid)
@@ -1027,7 +1620,7 @@ class ZoneCounter:
         polys, contours = self._ensure_zone_geometry_cache()
         # truck/bus boxes this frame, for cabin suppression (raw class: a truck
         # flickering to car for one frame is rare and cheap to miss)
-        truck_boxes = ([(j, dets.xyxy[j]) for j in range(len(dets))
+        truck_boxes = ([(j, dets.xyxy[j], int(tids[j])) for j in range(len(dets))
                         if int(dets.class_id[j]) in self.TRUCK_CLS]
                        if dets.class_id is not None else [])
         # Rows the detector demoted truck->car by size (detector.py) carry a
@@ -1053,6 +1646,8 @@ class ZoneCounter:
         if eff_heights is None or len(eff_heights) != len(dets):
             eff_heights = None
 
+        live_boxes: Dict[int, Tuple[float, float, float, float]] = {}
+        det_geom = []
         for i in range(len(dets)):
             tid = int(tids[i])
             cls = int(dets.class_id[i]) if dets.class_id is not None else -1
@@ -1065,6 +1660,7 @@ class ZoneCounter:
                 float(dets.xyxy[i][0]), float(dets.xyxy[i][1]),
                 float(dets.xyxy[i][2]), float(dets.xyxy[i][3]),
             )
+            live_boxes[tid] = bbox
             bottom_pt = (float(cents[i][0]), float(dets.xyxy[i][3]))
             conf = float(dets.confidence[i]) if dets.confidence is not None else -1.0
             prev = self._prev.get(tid)
@@ -1090,9 +1686,12 @@ class ZoneCounter:
             if tid not in self._born_frame:
                 self._born_frame[tid] = self._frame_idx
                 self._birth_centroid[tid] = pt
+                self._birth_box[tid] = bbox
             self._last_seen_frame[tid] = self._frame_idx
             self._last_centroid[tid] = pt
             self._age[tid] = self._age.get(tid, 0) + 1
+            lin_scale = self._linear_perspective_scale(bbox[3])
+            self._update_track_motion(tid, pt, prev, prev_seen, lin_scale)
             fc = self._first_cls.setdefault(tid, [])
             if len(fc) < 2:
                 fc.append(cls)
@@ -1150,139 +1749,108 @@ class ZoneCounter:
             if self.debug:
                 tr = self.trails.setdefault(tid, deque(maxlen=self.TRAIL_LEN))
                 tr.append(pt)
+            det_geom.append((tid, cls, pt, bbox, bottom_pt, conf, prev, lin_scale))
+
+        self._refresh_stationary_locks(live, live_boxes)
+
+        for i, (tid, cls, pt, bbox, bottom_pt, conf, prev, lin_scale) in enumerate(det_geom):
             if freeze or tid < 0 or self._age[tid] < self.min_track_frames:
                 continue
-            # A stable, confident id outranks spatial dedup: swarm riders
-            # passing the same spot are real, not re-ID ghosts.
-            trusted = (self._age[tid] >= self.STABLE_FRAMES
-                       and conf >= self.STABLE_CONF)
             claimed_zi = self._counted_track_zone.get(tid) if self._single_count_per_track else None
             if claimed_zi is not None:
                 if 0 <= claimed_zi < len(contours):
                     in_zone = (cv2.pointPolygonTest(contours[claimed_zi], pt, False) >= 0
                                or cv2.pointPolygonTest(contours[claimed_zi], bottom_pt, False) >= 0)
-                    if tid in self.counted_id_class[claimed_zi] and in_zone:
-                        self._zone_ghost[claimed_zi][tid] = pt
-                        re = self._reattribute(claimed_zi, tid,
-                                               self._resolved_class(tid, cls),
-                                               conf, pt[0], pt[1], now)
-                        if re is not None:
-                            events.append(re)
-                        self._record_counted_track(
-                            claimed_zi, tid,
-                            self._class_group(self.counted_id_class[claimed_zi][tid]),
-                            bbox, now,
-                        )
+                    self._handle_counted_in_zone(
+                        claimed_zi, tid, cls, conf, pt, bbox, in_zone, now, events
+                    )
                 continue
 
             dir_rejected = False
             matched = False
+            rejected_zis = set()
+            overtake_vec = None
             for zi, contour in enumerate(contours):
                 in_zone = (cv2.pointPolygonTest(contour, pt, False) >= 0
                            or cv2.pointPolygonTest(contour, bottom_pt, False) >= 0)
                 if tid in self._counted[zi]:
-                    if tid in self.counted_id_class[zi] and in_zone:
-                        self._zone_ghost[zi][tid] = pt
-                        re = self._reattribute(zi, tid,
-                                               self._resolved_class(tid, cls),
-                                               conf, pt[0], pt[1], now)
-                        if re is not None:
-                            events.append(re)
-                        self._record_counted_track(
-                            zi, tid, self._class_group(self.counted_id_class[zi][tid]), bbox, now
-                        )
+                    self._handle_counted_in_zone(
+                        zi, tid, cls, conf, pt, bbox, in_zone, now, events
+                    )
                     if self._single_count_per_track:
                         matched = True
                         break
                     continue
-                inside = in_zone
-                if not inside and not (prev is not None
-                                       and _crosses_polygon(polys[zi], prev, pt)):
+                if not in_zone and not (prev is not None
+                                        and _crosses_polygon(polys[zi], prev, pt)):
                     continue
-                # Inherit pre-occlusion displacement/flow anchor locally for this zone check.
-                ghost = self._match_ghost(zi, tid, live)
-                sx, sy = self._start[ghost] if (ghost is not None and ghost in self._start) else self._start[tid]
-                # Filter 1: displacement gate — static FP (bush) never counts.
-                still_escaped = False
-                if (pt[0] - sx) ** 2 + (pt[1] - sy) ** 2 < self.min_disp2:
-                    still = self._zone_still.setdefault(tid, {})
-                    still[zi] = still.get(zi, 0) + 1
-                    if (still[zi] >= self.still_count_frames
-                            and conf >= self.still_min_conf):
-                        still.pop(zi)
-                        still_escaped = True
-                    else:
-                        continue
-                dir_dx = pt[0] - sx
-                dir_dy = pt[1] - sy
-                if still_escaped and math.hypot(dir_dx, dir_dy) <= 1e-9 and tid in self._last_valid_dir:
-                    dir_dx, dir_dy = self._last_valid_dir[tid]
-                if not self._is_direction_allowed(dir_dx, dir_dy, zi):
-                    dir_rejected = True
-                    continue
-                vote = self._resolved_class(tid, cls)
-                cabin_box = (vote == self.CAR_CLS
-                             or (car_demoted is not None
-                                 and bool(car_demoted[i])))
-                if (cabin_box and truck_boxes
-                        and not (flags is not None and bool(flags[i]))):
-                    other_trucks = [box for j, box in truck_boxes if j != i]
-                    if other_trucks and self._inside_truck(
-                        dets.xyxy[i], other_trucks, self.cabin_iou, self.cabin_area_ratio
-                    ):
-                        self._counted[zi].add(tid)
-                        self._counted_track_zone[tid] = zi
-                        self.suppressed_cabin += 1
+                if self.motion_mode == "stop_and_go":
+                    grp_pre = self._class_group(self._resolved_class(tid, cls))
+                    lock_old = self._match_stationary_lock(zi, tid, grp_pre, pt, live)
+                    if lock_old is not None:
+                        lock = self._stationary_locks[zi].pop(lock_old)
+                        self._handover(zi, lock_old, tid, count_as_suppressed=True)
+                        self.counted_id_class[zi][tid] = lock["label"]
+                        if lock["label"] == self._label(self.CAR_CLS):
+                            self._car_lock_latched.add(tid)
                         if self._single_count_per_track:
                             matched = True
                             break
                         continue
-                if not trusted and self._is_jitter_duplicate(zi, pt, now):
-                    self._counted[zi].add(tid)
-                    self._counted_track_zone[tid] = zi
-                    self.suppressed += 1
-                    for old in [o for o, (ox, oy) in self._zone_ghost[zi].items()
-                                if (ox - pt[0]) ** 2 + (oy - pt[1]) ** 2 <= self.dedup_r2]:
-                        self._zone_ghost[zi].pop(old, None)
-                    if self._single_count_per_track:
-                        matched = True
-                        break
+                # Inherit pre-occlusion displacement/flow anchor locally for this zone check.
+                ghost = self._match_ghost(zi, tid, live)
+                sx, sy = self._start[ghost] if (ghost is not None and ghost in self._start) else self._start[tid]
+                still_escaped = False
+                if self.motion_mode == "stop_and_go":
+                    if self._motion_state.get(tid) != "moving":
+                        continue
+                elif (pt[0] - sx) ** 2 + (pt[1] - sy) ** 2 < self.min_disp2:
+                    still = self._zone_still.setdefault(tid, {})
+                    still[zi] = still.get(zi, 0) + 1
+                    if still[zi] >= self.still_count_frames and conf >= self.still_min_conf:
+                        still.pop(zi)
+                        still_escaped = True
+                    else:
+                        continue
+                dir_ok, dir_dx, dir_dy = self._resolve_direction_vector(
+                    tid, pt, sx, sy, zi, lin_scale, still_escaped=still_escaped
+                )
+                if not dir_ok:
+                    dir_rejected = True
+                    rejected_zis.add(zi)
+                    overtake_vec = (dir_dx, dir_dy)
                     continue
-                if ghost is not None:
-                    self._handover(zi, ghost, tid)
-                    if self._single_count_per_track:
-                        matched = True
-                        break
+                outcome = self._try_accept_count(
+                    zi, i, tid, cls, conf, pt, bbox, sx, sy, lin_scale,
+                    live, now, dets, truck_boxes, flags, car_demoted, ghost, events,
+                )
+                if outcome == "deferred":
                     continue
-                group = self._class_group(vote)
-                dup_old = self._match_vanished_track(zi, tid, group, bbox, pt, live, now)
-                if dup_old is not None:
-                    self._handover(zi, dup_old, tid, count_as_suppressed=True)
-                    if self._single_count_per_track:
-                        matched = True
-                        break
-                    continue
-                self._counted[zi].add(tid)
-                self._counted_track_zone[tid] = zi
-                label = self._label(vote)
-                self.counted_id_class[zi][tid] = label
-                self._recent[zi].append((now, pt[0], pt[1]))
-                self._record_counted_track(zi, tid, group, bbox, now)
-                self.total += 1
-                self.total_by_class[label] += 1
-                meta = self._zone_meta_for(zi)
-                zname = meta["name"]
-                dkey = _dir_bucket_key(label)
-                db = self.counts_by_direction.setdefault(zname, {"motor": 0, "mobil": 0, "truk": 0})
-                if dkey in db:
-                    db[dkey] += 1
-                events.append({"zone": zi, "zone_id": meta["id"], "zone_name": zname,
-                               "zone_direction": meta["direction"], "track_id": tid,
-                               "class_id": vote, "class_name": label, "confidence": conf,
-                               "cx": pt[0], "cy": pt[1], "t": now})
                 if self._single_count_per_track:
                     matched = True
                     break
+            if (self.motion_mode == "stop_and_go"
+                    and self.allow_overtake_cross_zone
+                    and dir_rejected and not matched
+                    and tid not in self._counted_track_zone
+                    and overtake_vec is not None):
+                best_zj = self._find_overtake_zone(
+                    tid, pt, overtake_vec[0], overtake_vec[1],
+                    rejected_zis, lin_scale, contours,
+                )
+                if best_zj is not None:
+                    ghost_ov = self._match_ghost(best_zj, tid, live)
+                    sx_ov, sy_ov = (
+                        self._start[ghost_ov]
+                        if (ghost_ov is not None and ghost_ov in self._start)
+                        else self._start[tid]
+                    )
+                    self._try_accept_count(
+                        best_zj, i, tid, cls, conf, pt, bbox, sx_ov, sy_ov,
+                        lin_scale, live, now, dets, truck_boxes, flags, car_demoted,
+                        ghost_ov, events,
+                    )
+                    matched = True
             if dir_rejected and not matched:
                 self.suppressed_direction += 1
         for tid in [t for t in self.class_hist if t not in live]:
@@ -1327,9 +1895,18 @@ class ZoneCounter:
             self._missing.clear()
             self._born_frame.clear()
             self._birth_centroid.clear()
+            self._birth_box.clear()
             self._last_seen_frame.clear()
             self._last_centroid.clear()
             self._zone_ghost = [dict() for _ in self.zones]
+            self._pos_hist.clear()
+            self._motion_state.clear()
+            self._stop_streak.clear()
+            self._stop_anchor.clear()
+            self._was_stationary.clear()
+            self._resume_streak.clear()
+            self._cabin_deferred_tids.clear()
+            self._stationary_locks = [dict() for _ in self.zones]
             self._frame_idx = 0
             self.ghost_handovers = 0
             self._counted = [set() for _ in self.zones]
@@ -1407,6 +1984,7 @@ class ZoneCounter:
             self._counted_track_zone.clear()
             self._recent = [deque() for _ in self.zones]
             self._zone_ghost = [dict() for _ in self.zones]
+            self._stationary_locks = [dict() for _ in self.zones]
             self._recent_counted_tracks = [dict() for _ in self.zones]   # latches are gone
 
     def set_zones(self, zones: List[Union[sv.PolygonZone, dict, list]]) -> None:
@@ -1438,6 +2016,7 @@ class ZoneCounter:
             self._counted_track_zone.clear()
             self._recent = [deque() for _ in self.zones]
             self._zone_ghost = [dict() for _ in self.zones]
+            self._stationary_locks = [dict() for _ in self.zones]
             self._recent_counted_tracks = [dict() for _ in self.zones]
 
     def draw_zones(self, frame: np.ndarray) -> np.ndarray:

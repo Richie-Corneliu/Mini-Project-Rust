@@ -60,6 +60,18 @@ counter:
   ghost_ttl_frames: 12
   ghost_radius_px: 35
   min_track_frames: 2
+  motion_mode: stop_and_go
+  motion_window_frames: 5
+  stop_speed_px: 1.5
+  stop_frames: 10
+  resume_displacement_px: 22.0
+  creep_displacement_px: 45.0
+  resume_frames: 3
+  move_step_px: 2.0
+  stationary_lock_iou: 0.5
+  stationary_lock_clear_frames: 15
+  allow_overtake_cross_zone: true
+  cabin_rel_speed_px: 3.0
 ui:
   show_diagnostics: false   # or ATCS_DIAGNOSTICS=1 to flip on without editing config
 logging:

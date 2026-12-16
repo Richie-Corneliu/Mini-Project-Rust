@@ -1,0 +1,625 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::Value;
+use tower::ServiceExt;
+
+use atcs_rs::api;
+use atcs_rs::state::AppState;
+
+fn setup_temp_project(tag: &str) -> PathBuf {
+    let base = std::env::temp_dir().join(format!("atcs_rs_it_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("config")).unwrap();
+    std::fs::create_dir_all(base.join("logs")).unwrap();
+    std::fs::write(
+        base.join("config").join("nodes.yaml"),
+        r#"# Node registry
+nodes:
+- id: node_01
+  nama: Simpang Omnia
+  lat: -7.419797
+  lng: 109.229791
+  source: rtsp://admin:secret@10.26.110.128/h264/ch1/main/av_stream/
+  zones:
+  - name: zone
+    polygon:
+    - - 13
+      - 701
+    - - 34
+      - 21
+    - - 722
+      - 5
+"#,
+    )
+    .unwrap();
+    base
+}
+
+async fn read_json(resp: axum::response::Response) -> Value {
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn test_status_and_nodes_redacted() {
+    let root = setup_temp_project("status_nodes");
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    state.seed_from_daily_stats().await;
+    let app = api::router(state);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(body["status"], "active");
+    assert_eq!(body["nodes"][0], "node_01");
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/nodes")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(
+        body["nodes"][0]["source"],
+        "rtsp://***:***@10.26.110.128/h264/ch1/main/av_stream/"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_nodes_crud_roundtrip() {
+    let root = setup_temp_project("crud");
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    let app = api::router(state);
+
+    // Create
+    let create_payload = serde_json::json!({
+        "nama": "Simpang Baru",
+        "lat": -7.425,
+        "lng": 109.235,
+        "source": "rtsp://user:pw@10.0.0.5/stream"
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/nodes")
+                .header("content-type", "application/json")
+                .body(Body::from(create_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = read_json(resp).await;
+    let new_id = created["node"]["id"].as_str().unwrap().to_string();
+    assert_eq!(new_id, "node_02");
+
+    // Update (keep redacted source -> source_changed = false)
+    let update_payload = serde_json::json!({
+        "nama": "Simpang Baru Updated",
+        "source": "rtsp://***:***@10.0.0.5/stream"
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/nodes/{new_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(update_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let updated = read_json(resp).await;
+    assert_eq!(updated["node"]["nama"], "Simpang Baru Updated");
+    assert_eq!(updated["source_changed"], false);
+
+    // Delete
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/nodes/{new_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let deleted = read_json(resp).await;
+    assert_eq!(deleted["deleted"], new_id);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_traffic_data_and_export_csv() {
+    let root = setup_temp_project("traffic_csv");
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    state.seed_from_daily_stats().await;
+    let app = api::router(state);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/traffic-data")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let td = read_json(resp).await;
+    assert_eq!(td["is_historical"], false);
+    assert_eq!(td["nodes"]["node_01"]["nama"], "Simpang Omnia");
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/export-csv/node_01")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(text.starts_with('\u{feff}'));
+    let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
+    // 1 header + 96 intervals + 1 TOTAL row = 98 lines
+    assert_eq!(lines.len(), 98);
+    assert_eq!(lines[0], "Interval Waktu,Arah,Motor,Mobil,Truk/Bus,Total");
+    assert!(lines.last().unwrap().starts_with("TOTAL,Semua,"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_shutdown_localhost_only() {
+    let root = setup_temp_project("shutdown");
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    let app = api::router(state);
+
+    // Remote IP -> 403
+    let mut req_remote = Request::builder()
+        .method("POST")
+        .uri("/api/v1/system/shutdown")
+        .body(Body::empty())
+        .unwrap();
+    req_remote
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 1234))));
+    let resp = app.clone().oneshot(req_remote).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Localhost IP -> 200
+    let mut req_local = Request::builder()
+        .method("POST")
+        .uri("/api/v1/system/shutdown")
+        .body(Body::empty())
+        .unwrap();
+    req_local
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1234))));
+    let resp = app.oneshot(req_local).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(body["status"], "shutting_down");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_telemetry_and_zone_queue() {
+    let root = setup_temp_project("telemetry_zone");
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    let app = api::router(state.clone());
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/system/telemetry")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let tel = read_json(resp).await;
+    assert_eq!(tel["engine"], "idle");
+    assert_eq!(tel["ui_variant"], "macos-liquid-glass");
+    assert!(tel["uptime_seconds"].is_u64());
+    assert_eq!(tel["active_workers"], 0);
+
+    let zone_payload = serde_json::json!({
+        "zones": [{
+            "id": "zone_1",
+            "name": "Jalur Utama",
+            "direction": "all",
+            "color": "#38bdf8",
+            "points": [[10, 10], [100, 10], [100, 100], [10, 100]]
+        }]
+    });
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/nodes/node_01/zones")
+                .header("content-type", "application/json")
+                .body(Body::from(zone_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let zres = read_json(resp).await;
+    assert_eq!(zres["applied"], true);
+
+    let cmds = state.pop_commands("node_01").await;
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0]["action"], "update_zone");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_viewer_refcount_keeps_render_active() {
+    let root = setup_temp_project("viewer_refcount");
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    assert!(!state.is_node_render_active("node_01").await);
+
+    let g1 = state.add_viewer("node_01");
+    let g2 = state.add_viewer("node_01");
+    assert_eq!(state.viewer_count("node_01"), 2);
+    assert!(state.is_node_render_active("node_01").await);
+
+    drop(g1);
+    assert_eq!(state.viewer_count("node_01"), 1);
+    assert!(state.is_node_render_active("node_01").await);
+
+    drop(g2);
+    assert_eq!(state.viewer_count("node_01"), 0);
+    assert!(!state.is_node_render_active("node_01").await);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_alerts_lifecycle_and_ack() {
+    let root = setup_temp_project("alerts");
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    state.observe_traffic_status("node_01", "Simpang Omnia", 10).await;
+    // Duplicate same status -> 0 alerts
+    state.observe_traffic_status("node_01", "Simpang Omnia", 12).await;
+    // Escalate to PADAT -> 0 alerts (only MACET triggers alerts)
+    state.observe_traffic_status("node_01", "Simpang Omnia", 30).await;
+    // Escalate to MACET -> 1 critical alert
+    state.observe_traffic_status("node_01", "Simpang Omnia", 75).await;
+    // Recovery to LANCAR -> no recovery alert
+    state.observe_traffic_status("node_01", "Simpang Omnia", 10).await;
+    // Re-enter MACET inside 60s cooldown -> suppressed
+    state.observe_traffic_status("node_01", "Simpang Omnia", 80).await;
+
+    let app = api::router(state.clone());
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/v1/alerts").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let data = read_json(resp).await;
+    assert_eq!(data["unread_count"], 1);
+    assert_eq!(data["alerts"].as_array().unwrap().len(), 1);
+    assert_eq!(data["alerts"][0]["severity"], "critical");
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/alerts/ack")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let acked = read_json(resp).await;
+    assert_eq!(acked["unread_count"], 0);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_summary_csv_and_snapshot_and_diagnostics() {
+    let root = setup_temp_project("summary_snap");
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    state.seed_from_daily_stats().await;
+    {
+        let mut map = state.inner.nodes_state.write().await;
+        let st = map.entry("node_01".to_string()).or_default();
+        st.motor = 100;
+        st.mobil = 50;
+        st.truk = 10;
+    }
+    let app = api::router(state.clone());
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/export-summary-csv")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let text = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
+    assert_eq!(lines[0], "Simpang,Status,Motor,Mobil,Truk/Bus,Total,SMP,SMP/Jam,Jam Puncak,Slot Puncak,PHF");
+    assert!(lines[1].contains("88.0"));
+    assert!(lines.last().unwrap().starts_with("TOTAL JARINGAN,Semua,"));
+
+    // No frame yet -> 503
+    let resp503 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshot/node_01")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Frame present -> 200 JPEG
+    state
+        .inner
+        .latest_frames
+        .write()
+        .await
+        .insert("node_01".to_string(), (1, bytes::Bytes::from_static(&[0xFF, 0xD8, 0xAA, 0xFF, 0xD9])));
+    let resp200 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/snapshot/node_01")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp200.status(), StatusCode::OK);
+    let jpg = resp200.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
+
+    // Diagnostics command queues properly even with non-JSON Content-Type & empty body
+    let diag_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/control/node_01/diagnostics")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(diag_resp.status(), StatusCode::OK);
+    let cmds = state.pop_commands("node_01").await;
+    assert_eq!(cmds[0], serde_json::json!("diagnostics"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_sse_stream_endpoint_headers() {
+    let root = setup_temp_project("sse");
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    let app = api::router(state);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/stream/events")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("text/event-stream"), "got content-type: {ct}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_monthly_csv_node_and_summary() {
+    let root = setup_temp_project("monthly_csv");
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    state.seed_from_daily_stats().await;
+
+    // Archive two days inside 2026-11
+    let mut day1_nodes = std::collections::HashMap::new();
+    let mut day1_hourly = std::collections::HashMap::new();
+    day1_hourly.insert(
+        "08".to_string(),
+        atcs_rs::stats::BucketCounts {
+            motor: 10,
+            mobil: 5,
+            truk: 1,
+            total: 16,
+            by_direction: Default::default(),
+        },
+    );
+    let mut day1_slots = std::collections::HashMap::new();
+    day1_slots.insert(
+        "08:00".to_string(),
+        atcs_rs::stats::BucketCounts {
+            motor: 10,
+            mobil: 5,
+            truk: 1,
+            total: 16,
+            by_direction: Default::default(),
+        },
+    );
+    day1_nodes.insert(
+        "node_01".to_string(),
+        atcs_rs::stats::NodeStatsDoc {
+            total: 16,
+            counts: atcs_rs::stats::ClassCounts { motor: 10, mobil: 5, truk: 1 },
+            by_direction: Default::default(),
+            hourly_counts: day1_hourly,
+            slot_counts: day1_slots,
+            session_starts: Vec::new(),
+        },
+    );
+    state
+        .inner
+        .stats_store
+        .archive_atomic(
+            &atcs_rs::stats::DailyStatsDoc {
+                date: "2026-11-05".to_string(),
+                nodes: day1_nodes,
+            },
+            "2026-11-05",
+        )
+        .unwrap();
+
+    let mut day2_nodes = std::collections::HashMap::new();
+    day2_nodes.insert(
+        "node_01".to_string(),
+        atcs_rs::stats::NodeStatsDoc {
+            total: 24,
+            counts: atcs_rs::stats::ClassCounts { motor: 14, mobil: 8, truk: 2 },
+            ..Default::default()
+        },
+    );
+    state
+        .inner
+        .stats_store
+        .archive_atomic(
+            &atcs_rs::stats::DailyStatsDoc {
+                date: "2026-11-20".to_string(),
+                nodes: day2_nodes,
+            },
+            "2026-11-20",
+        )
+        .unwrap();
+
+    let app = api::router(state);
+
+    // Invalid month -> 400
+    let bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/export-monthly-csv/node_01?month=2026-13")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Unknown node -> 404
+    let miss = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/export-monthly-csv/node_99?month=2026-11")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+
+    // Per-node monthly CSV
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/export-monthly-csv/node_01?month=2026-11")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cd = resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(cd.contains("laporan_bulanan_Simpang_Omnia_11-2026.csv"), "cd={cd}");
+    let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(body_bytes.starts_with("\u{feff}".as_bytes()), "missing UTF-8 BOM");
+    let text = String::from_utf8(body_bytes.to_vec()).unwrap();
+    let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
+    assert_eq!(lines[0], "Tanggal,Arah,Motor,Mobil,Truk/Bus,Total,SMP,Jam Puncak,PHF");
+    assert!(lines.iter().any(|l| l.starts_with("05-11-2026,Semua,10,5,1,16,8.8,08:00,0.25")));
+    assert!(lines.iter().any(|l| l.starts_with("20-11-2026,Semua,14,8,2,24,14.1,")));
+    assert!(lines.iter().any(|l| *l == "TOTAL BULAN,Semua,24,13,3,40,22.9,-,-"));
+    assert!(lines.iter().any(|l| l.starts_with("RATA-RATA / HARI AKTIF,2 hari,12.0,6.5,1.5,20.0,")));
+
+    // Summary monthly CSV
+    let sum_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/export-monthly-summary-csv?month=2026-11")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sum_resp.status(), StatusCode::OK);
+    let sum_cd = sum_resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(sum_cd.contains("rekap_bulanan_semua_simpang_11-2026.csv"), "cd={sum_cd}");
+    let sum_text = String::from_utf8(sum_resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let sum_lines: Vec<&str> = sum_text.trim_start_matches('\u{feff}').lines().collect();
+    assert_eq!(
+        sum_lines[0],
+        "Simpang,Hari Aktif,Motor,Mobil,Truk/Bus,Total,SMP,Rata-rata/Hari,Tanggal Puncak,Volume Puncak"
+    );
+    assert!(sum_lines.iter().any(|l| *l == "Simpang Omnia,2,24,13,3,40,22.9,20.0,20-11-2026,24"));
+    assert!(sum_lines.last().unwrap().starts_with("TOTAL JARINGAN,2,24,13,3,40,22.9,20.0,-,-"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

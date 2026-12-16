@@ -129,6 +129,28 @@ def _build_detector(cfg, polygons=None):
                     polygons=polygons)
 
 
+_COUNTER_MOTION_KEYS = (
+    "motion_mode",
+    "motion_window_frames",
+    "stop_speed_px",
+    "stop_frames",
+    "resume_displacement_px",
+    "creep_displacement_px",
+    "resume_frames",
+    "move_step_px",
+    "stationary_lock_iou",
+    "stationary_lock_clear_frames",
+    "allow_overtake_cross_zone",
+    "overtake_max_dist_px",
+    "cabin_rel_speed_px",
+)
+
+
+def _extract_counter_motion_kwargs(counter_cfg: dict) -> dict:
+    # Forward only present keys so overtake_max_dist_px keeps update_thresholds's ... sentinel when omitted.
+    return {k: counter_cfg[k] for k in _COUNTER_MOTION_KEYS if k in counter_cfg}
+
+
 def _build_pipeline(cfg, zones, source, debug):
     """Per-node streamer + counter + renderer from config, shared by run()
     and run_multi(). `source` is this node's raw URL or USB device index."""
@@ -174,7 +196,8 @@ def _build_pipeline(cfg, zones, source, debug):
                           y_ref_far=dc.get("y_ref_far"),
                           y_ref_mid=dc.get("y_ref_mid"),
                           y_ref_near=dc.get("y_ref_near"),
-                          debug=debug)
+                          debug=debug,
+                          **_extract_counter_motion_kwargs(counter_cfg))
     renderer = Renderer(zones, show_dims=dc.get("show_dims", True), debug=debug,
                         show_diagnostics=cfg.get("ui", {}).get("show_diagnostics"),
                         counter=counter,
@@ -419,7 +442,7 @@ class ConfigHotReloader:
         merged_cc = {**cc}
         for key in ("min_displacement_px", "allowed_directions", "flow_max_angle_deg",
                     "ghost_ttl_frames", "ghost_radius_px", "truck_confirm_frames",
-                    "truck_min_height_ratio", "min_track_frames"):
+                    "truck_min_height_ratio", "min_track_frames", *_COUNTER_MOTION_KEYS):
             if key in node_cfg:
                 merged_cc[key] = node_cfg[key]
 
@@ -443,6 +466,7 @@ class ConfigHotReloader:
                     scale_far=effective_scale_far,
                     scale_near=effective_scale_near,
                     min_track_frames=merged_cc.get("min_track_frames"),
+                    **_extract_counter_motion_kwargs(merged_cc),
                 )
             except ValueError as e:
                 log.warning("hot-reload rejected counter config for %s (%s)", node_id, e)
@@ -1449,7 +1473,7 @@ def run_multi(cfg, nodes, duration=None, debug=False,
         counter_keys = set(cfg.get("counter", {})) | {
             "max_stale_frames", "allowed_directions", "flow_max_angle_deg",
             "truck_min_area", "truck_confirm_frames", "truck_min_height_ratio",
-            "min_track_frames",
+            "min_track_frames", *_COUNTER_MOTION_KEYS,
         }
         counter_cfg = {**cfg.get("counter", {}),
                        **{k: n[k] for k in counter_keys if k in n}}
@@ -1558,6 +1582,7 @@ def run_multi(cfg, nodes, duration=None, debug=False,
             scale_far=det_over.get("scale_far"),
             scale_near=det_over.get("scale_near"),
             min_track_frames=counter_cfg.get("min_track_frames"),
+            **_extract_counter_motion_kwargs(counter_cfg),
         )
         if entry["renderer"] is not None:
             if "car_min_area" in det_over:

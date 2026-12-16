@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<html lang="id" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Smart ATCS Banyumas | Liquid Glass Command Center</title>
+
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a84ff'/%3E%3Cpath d='M7 11l14 4-2.2 6.8L5 17.8 7 11z' fill='%23fbbf24'/%3E%3Cpath d='M6 8.5l16.5 4.5-.8 2.2L5.3 10.7 6 8.5z' fill='%23ffffff'/%3E%3Ccircle cx='22.2' cy='18.8' r='2.6' fill='%23ffffff'/%3E%3C/svg%3E">
+
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+        crossorigin="">
+  <link rel="stylesheet" href="css/tokens.css?v=6">
+  <link rel="stylesheet" href="css/liquid-glass.css?v=6">
+</head>
+<body>
+
+  <!-- Floating macOS Menu Bar -->
+  <header class="macos-menubar liquid-glass">
+    <div class="menubar-left">
+      <div class="brand-cluster">
+        <div class="brand-emblem" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <path d="M3 6.5L18.5 10.6L17.8 12.6L2.4 8.5L3 6.5Z" fill="currentColor"/>
+            <path d="M4.2 9.4L17 12.8L15.1 18.2L3.2 15C2.5 14.8 2.1 14 2.3 13.3L3.4 10C3.5 9.5 3.9 9.3 4.2 9.4Z" fill="currentColor"/>
+            <circle cx="18.3" cy="15.8" r="2.7" fill="currentColor"/>
+            <circle cx="18.3" cy="15.8" r="1.2" fill="#fbbf24"/>
+          </svg>
+        </div>
+        <div class="brand-copy">
+          <div class="brand-title-row">
+            <h1>Smart ATCS Banyumas</h1>
+            <span class="live-pill" id="live-badge">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="live-badge-text">MEMUAT</span>
+            </span>
+          </div>
+          <span class="brand-sub">Dinas Perhubungan Kab. Banyumas</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="menubar-center">
+      <div class="view-switch" role="tablist" aria-label="Mode tampilan">
+        <button type="button" class="view-switch-btn is-active" id="btn-view-map" role="tab" aria-selected="true">Peta</button>
+        <button type="button" class="view-switch-btn" id="btn-view-wall" role="tab" aria-selected="false">CCTV Wall</button>
+      </div>
+
+      <button type="button" class="spotlight-trigger" id="btn-spotlight" aria-label="Buka Spotlight pencarian cepat">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"/>
+          <path d="m20 20-3.5-3.5"/>
+        </svg>
+        <span>Cari simpang atau aksi...</span>
+        <kbd class="kbd-hint">Ctrl+K</kbd>
+      </button>
+
+      <div class="telemetry-wrap">
+        <button type="button" class="telemetry-pill" id="btn-telemetry" aria-expanded="false" aria-controls="telemetry-popover">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="4" y="4" width="16" height="16" rx="3"/>
+            <path d="M9 9h6v6H9z"/>
+            <path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3"/>
+          </svg>
+          <span id="telemetry-pill-text">Engine</span>
+        </button>
+        <div class="telemetry-popover" id="telemetry-popover" role="dialog" aria-label="Telemetri engine Rust" hidden>
+          <h3>Telemetri Pipeline Rust</h3>
+          <div class="tel-grid">
+            <div class="tel-cell"><span>Execution Provider</span><strong id="tel-ep">-</strong></div>
+            <div class="tel-cell"><span>Batch Latency</span><strong id="tel-lat">-</strong></div>
+            <div class="tel-cell"><span>Worker Aktif</span><strong id="tel-workers">0</strong></div>
+            <div class="tel-cell"><span>Total Frame</span><strong id="tel-frames">0</strong></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="menubar-right">
+      <div class="alerts-wrap">
+        <button type="button" class="icon-pill-btn" id="btn-alerts" aria-label="Buka notifikasi insiden" aria-expanded="false" aria-controls="alerts-popover" title="Notifikasi Insiden">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+            <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+          </svg>
+          <span class="alert-badge" id="alert-badge" hidden>0</span>
+        </button>
+        <div class="alerts-popover" id="alerts-popover" role="dialog" aria-label="Pusat notifikasi insiden" hidden>
+          <div class="alerts-head">
+            <h3>Notifikasi Insiden</h3>
+            <button type="button" class="alerts-ack-btn" id="btn-alerts-ack">Tandai Dibaca</button>
+          </div>
+          <ul class="alerts-list" id="alerts-list">
+            <li class="alerts-empty">Belum ada insiden tercatat.</li>
+          </ul>
+        </div>
+      </div>
+
+      <button type="button" class="theme-toggle-btn" id="btn-theme-toggle" aria-label="Ubah tema terang atau gelap" title="Ubah tema (Terang / Gelap)">
+        <svg id="theme-icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+        </svg>
+        <svg id="theme-icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" hidden>
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+        </svg>
+      </button>
+
+      <div class="clock-pill">
+        <time id="clock-time" datetime="">--:--:--</time>
+        <span id="clock-date">Memuat tanggal</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="stage">
+    <div class="conn-error-banner" id="conn-error-banner" role="alert" hidden>
+      <span id="conn-error-text">Koneksi backend terputus.</span>
+      <button type="button" class="conn-retry-btn" id="conn-retry-btn">Coba Lagi</button>
+    </div>
+
+    <div class="toast-stack" id="toast-stack" aria-live="polite" aria-atomic="false"></div>
+
+    <!-- Map View -->
+    <section class="view is-visible" id="view-map" aria-label="Peta sebaran simpang">
+      <div id="map"></div>
+
+      <div class="map-filter-bar liquid-glass" id="map-filter-bar" role="group" aria-label="Filter status simpang">
+        <div class="segmented-group" id="segmented-filter">
+          <span class="segmented-thumb" id="segmented-thumb" aria-hidden="true"></span>
+          <button type="button" class="filter-chip is-active" data-filter="ALL" aria-pressed="true">
+            Semua <span class="filter-count" id="filter-count-all">0</span>
+          </button>
+          <button type="button" class="filter-chip" data-filter="LANCAR" aria-pressed="false">
+            <i class="fdot st-LANCAR" aria-hidden="true"></i>Lancar <span class="filter-count" id="filter-count-lancar">0</span>
+          </button>
+          <button type="button" class="filter-chip" data-filter="CONGESTED" aria-pressed="false">
+            <i class="fdot st-PADAT" aria-hidden="true"></i>Padat / Macet <span class="filter-count" id="filter-count-congested">0</span>
+          </button>
+        </div>
+        <span class="filter-sep" aria-hidden="true"></span>
+        <button type="button" class="btn-manage-nodes" id="btn-manage-nodes">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+            <path d="M12 5v14M5 12h14"/>
+          </svg>
+          <span>Kelola Simpang</span>
+        </button>
+      </div>
+
+      <div class="map-pick-banner liquid-glass" id="map-pick-banner" role="status" aria-live="polite" hidden>
+        <div class="pick-banner-text">
+          <span>Klik titik lokasi simpang di peta, tekan Esc untuk batal</span>
+          <code class="pick-coord-readout" id="pick-coord-readout">Belum dipilih</code>
+        </div>
+        <div class="pick-banner-actions">
+          <button type="button" class="pick-btn pick-confirm" id="pick-confirm-btn" disabled>Gunakan Titik Ini</button>
+          <button type="button" class="pick-btn pick-cancel" id="pick-cancel-btn">Batal</button>
+        </div>
+      </div>
+
+      <div class="marker-hover-popup liquid-glass" id="marker-hover-popup" role="tooltip" aria-hidden="true" hidden>
+        <div class="hover-head">
+          <strong class="hover-name" id="hover-node-name">-</strong>
+          <span class="status-pill st-OFFLINE" id="hover-stream-badge">OFFLINE</span>
+        </div>
+        <div class="hover-video-wrap" id="hover-video-wrap">
+          <span class="hover-video-empty" id="hover-video-empty">Memuat pratinjau...</span>
+        </div>
+        <div class="hover-counts">
+          <div class="hover-count-cell"><span>Motor</span><strong id="hover-motor">0</strong></div>
+          <div class="hover-count-cell"><span>Mobil</span><strong id="hover-mobil">0</strong></div>
+          <div class="hover-count-cell"><span>Truk/Bus</span><strong id="hover-truk">0</strong></div>
+        </div>
+      </div>
+
+      <div class="map-legend liquid-glass" aria-label="Keterangan status lalu lintas">
+        <span class="legend-item st-LANCAR"><i></i>Lancar</span>
+        <span class="legend-item st-PADAT"><i></i>Padat</span>
+        <span class="legend-item st-MACET"><i></i>Macet</span>
+      </div>
+
+      <button type="button" class="sidebar-reopen-btn liquid-glass" id="btn-sidebar-reopen" hidden aria-label="Tampilkan ringkasan simpang">
+        <span>Ringkasan Simpang</span>
+      </button>
+
+      <aside class="glass-sidebar liquid-glass" id="glass-sidebar" aria-label="Ringkasan status lalu lintas">
+        <header class="menu-head">
+          <h2>Ringkasan Simpang</h2>
+          <div class="menu-head-actions">
+            <button type="button" class="menu-add-btn" id="btn-add-node-quick">+ Tambah</button>
+            <span class="menu-count" id="menu-count">0 titik</span>
+            <button type="button" class="icon-btn-sm" id="btn-sidebar-collapse" aria-expanded="true" aria-label="Sembunyikan panel ringkasan" title="Sembunyikan panel">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 18 6-6-6-6"/></svg>
+            </button>
+          </div>
+        </header>
+
+        <div class="menu-total">
+          <div class="total-item">
+            <span>Total Kendaraan</span>
+            <strong id="total-kendaraan">0</strong>
+          </div>
+          <div class="total-item">
+            <span>Simpang Terpantau</span>
+            <strong id="total-simpang">0</strong>
+          </div>
+        </div>
+
+        <div class="class-split-wrap">
+          <div class="class-split" aria-label="Sebaran kelas kendaraan jaringan">
+            <span class="class-seg seg-motor" id="class-split-motor" title="Motor"></span>
+            <span class="class-seg seg-mobil" id="class-split-mobil" title="Mobil"></span>
+            <span class="class-seg seg-truk" id="class-split-truk" title="Truk/Bus"></span>
+          </div>
+          <div class="class-split-key" aria-hidden="true">
+            <span><i class="dot-motor"></i>Motor</span>
+            <span><i class="dot-mobil"></i>Mobil</span>
+            <span><i class="dot-truk"></i>Truk/Bus</span>
+          </div>
+        </div>
+
+        <div class="menu-list-head">
+          <span>TITIK CCTV AKTIF</span>
+          <div class="menu-export-group">
+            <button type="button" class="mini-export-btn" id="btn-export-summary-map" title="Unduh rekap harian CSV semua simpang">Rekap CSV</button>
+            <button type="button" class="mini-export-btn" id="btn-export-monthly-summary-map" title="Unduh rekap bulanan CSV semua simpang">Rekap Bulanan</button>
+          </div>
+        </div>
+
+        <ul class="menu-list" id="menu-list">
+          <li class="menu-empty">Memuat data simpang...</li>
+        </ul>
+      </aside>
+
+      <!-- Floating macOS Bottom Camera Dock -->
+      <nav class="macos-dock liquid-glass" id="macos-dock" aria-label="Akses cepat kamera simpang"></nav>
+    </section>
+
+    <!-- Multi-Camera CCTV Operations Wall -->
+    <section class="view" id="view-wall" aria-label="Dinding operasi CCTV multi-kamera">
+      <div class="wall-shell">
+        <div class="wall-header liquid-glass">
+          <div class="wall-head-left">
+            <h2>CCTV Operations Wall</h2>
+            <span class="wall-summary-pill tabular" id="wall-summary-pill">0 kamera · 0 kendaraan · 0 SMP</span>
+          </div>
+          <div class="wall-head-actions">
+            <button type="button" class="control-btn" id="btn-export-summary-wall">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+              Rekap Semua (CSV)
+            </button>
+            <button type="button" class="control-btn" id="btn-export-monthly-summary-wall">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+              Rekap Bulanan (CSV)
+            </button>
+            <button type="button" class="back-btn" id="btn-wall-back">
+              <span>Kembali ke Peta</span>
+            </button>
+          </div>
+        </div>
+        <div class="wall-grid" id="wall-grid"></div>
+      </div>
+    </section>
+
+    <!-- Camera Analytics View -->
+    <section class="view" id="view-count" aria-label="Analitik dan hitung kendaraan">
+      <div class="count-layout">
+        <div class="count-main">
+          <div class="viewport-header liquid-glass">
+            <div class="viewport-head-left">
+              <button type="button" class="back-btn" id="back-btn">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                <span>Kembali ke Peta</span>
+              </button>
+              <h2 class="viewport-title" id="panel-place">-</h2>
+            </div>
+            <div class="viewport-head-right">
+              <span class="cam-chip st-LANCAR" id="cam-chip">CAM 00</span>
+            </div>
+          </div>
+
+          <div class="video-stage" id="video-stage">
+            <img class="stage-video" id="stage-video" width="1280" height="720" alt="Siaran langsung CCTV simpang" decoding="async">
+            <canvas id="zone-canvas" aria-label="Area gambar zona penghitungan"></canvas>
+
+            <div class="stream-overlay" id="stream-overlay" role="status" aria-live="polite" hidden>
+              <span class="stream-spinner" aria-hidden="true"></span>
+              <span>Aliran CCTV terputus sementara, menyambungkan ulang...</span>
+            </div>
+          </div>
+
+          <div class="zone-editor-panel liquid-glass" id="zone-editor-panel" hidden>
+            <div class="ze-head">
+              <div>
+                <span class="ze-title">EDITOR ZONA &amp; ARAH</span>
+                <span class="ze-canvas-hint" id="ze-canvas-hint">Klik kanvas untuk menambah titik, seret sudut untuk menggeser.</span>
+              </div>
+              <button type="button" class="ze-add-btn" id="ze-add-btn">+ Tambah Zona</button>
+            </div>
+            <div class="ze-body">
+              <ul class="ze-list" id="ze-zone-list" aria-label="Daftar zona penghitungan"></ul>
+              <div class="ze-props">
+                <div class="ze-fields">
+                  <label class="ze-field">
+                    <span>Nama Arah / Zona</span>
+                    <input type="text" id="ze-name-input" maxlength="60" placeholder="misal: Arah Alun-Alun">
+                  </label>
+                  <label class="ze-field">
+                    <span>Arah Gerak</span>
+                    <select id="ze-dir-select">
+                      <option value="all">Semua Arah</option>
+                      <option value="down">Mendekat ke Kamera (Bawah)</option>
+                      <option value="up">Menjauh dari Kamera (Atas)</option>
+                      <option value="left">Bergerak ke Kiri</option>
+                      <option value="right">Bergerak ke Kanan</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="ze-bottom-row">
+                  <div>
+                    <span class="ze-color-label">Warna Zona</span>
+                    <div class="ze-swatches" id="ze-swatches" role="group" aria-label="Warna zona">
+                      <button type="button" class="ze-swatch" data-color="#22c55e" aria-label="Hijau" style="--sw:#22c55e"></button>
+                      <button type="button" class="ze-swatch" data-color="#38bdf8" aria-label="Biru Langit" style="--sw:#38bdf8"></button>
+                      <button type="button" class="ze-swatch" data-color="#eab308" aria-label="Kuning" style="--sw:#eab308"></button>
+                      <button type="button" class="ze-swatch" data-color="#f97316" aria-label="Oranye" style="--sw:#f97316"></button>
+                      <button type="button" class="ze-swatch" data-color="#a855f7" aria-label="Ungu" style="--sw:#a855f7"></button>
+                      <button type="button" class="ze-swatch" data-color="#f43f5e" aria-label="Merah Muda" style="--sw:#f43f5e"></button>
+                    </div>
+                  </div>
+                  <div class="ze-tools">
+                    <button type="button" class="ze-tool-btn" id="ze-undo-btn">Undo Titik</button>
+                    <button type="button" class="ze-tool-btn" id="ze-redraw-btn">Gambar Ulang</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="viewport-toolbar liquid-glass" aria-label="Kontrol kamera">
+            <button type="button" class="control-btn" id="reset-counter-btn">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.3-5.7L4 8.5M4 4v4.5h4.5"/></svg>
+              Reset Counter
+            </button>
+            <button type="button" class="control-btn record-btn" id="toggle-record-btn">
+              <span class="record-dot" aria-hidden="true"></span>
+              <span id="toggle-record-label">Rekam MP4</span>
+            </button>
+            <button type="button" class="control-btn" id="toggle-diag-btn" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+              <span id="toggle-diag-label">Diagnostics</span>
+            </button>
+            <button type="button" class="control-btn" id="snapshot-btn">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+              Snapshot
+            </button>
+            <button type="button" class="control-btn" id="draw-zone-btn">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>
+              <span id="draw-zone-label">Edit Zona</span>
+            </button>
+            <button type="button" class="control-btn save-zone-btn" id="save-zone-btn" hidden disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2zM17 21v-8H7v8M7 3v5h8"/></svg>
+              Simpan Zona
+            </button>
+            <p class="control-status" id="control-status" aria-live="polite"></p>
+          </div>
+        </div>
+
+        <aside class="analytics liquid-glass" aria-label="Panel analitik">
+          <section class="metric-grid" aria-label="Hitungan kendaraan saat ini">
+            <article class="metric-cell">
+              <span class="metric-label">TOTAL</span>
+              <strong class="metric-val" id="sum-total">0</strong>
+            </article>
+            <article class="metric-cell">
+              <span class="metric-label"><i class="dot-motor"></i>MOTOR</span>
+              <strong class="metric-val" id="count-motor">0</strong>
+            </article>
+            <article class="metric-cell">
+              <span class="metric-label"><i class="dot-mobil"></i>MOBIL</span>
+              <strong class="metric-val" id="count-mobil">0</strong>
+            </article>
+            <article class="metric-cell">
+              <span class="metric-label"><i class="dot-truk"></i>TRUK/BUS</span>
+              <strong class="metric-val" id="count-truk">0</strong>
+            </article>
+          </section>
+
+          <section class="kpi-card" aria-label="Ringkasan rata-rata, puncak, dan okupansi">
+            <div class="kpi-strip">
+              <div>
+                <span class="kpi-label">RATA-RATA / JAM</span>
+                <strong class="kpi-val" id="avg-hour">0</strong>
+                <small id="avg-basis" class="stat-sub">menunggu data...</small>
+              </div>
+              <div>
+                <span class="kpi-label">PUNCAK</span>
+                <strong class="kpi-val" id="peak-hour">0</strong>
+                <small class="stat-sub">tercatat</small>
+              </div>
+              <div>
+                <div class="gauge st-LANCAR" id="gauge">
+                  <span class="kpi-label">OKUPANSI</span>
+                  <div class="occ-row">
+                    <strong class="kpi-val" id="occ-value">0%</strong>
+                    <span class="occ-badge st-LANCAR" id="gauge-status"><span id="occ-label">LANCAR</span></span>
+                  </div>
+                  <div class="occ-track" aria-hidden="true">
+                    <div class="gauge-fill" id="gauge-fill"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <p class="gauge-note" id="occ-note">Menunggu data deteksi.</p>
+            <div class="mkji-strip" aria-label="Metrik rekayasa lalu lintas MKJI 1997">
+              <div class="mkji-cell" title="Satuan Mobil Penumpang (Motor 0.25, Mobil 1.0, Truk/Bus 1.3)">
+                <span>SMP TOTAL</span>
+                <strong id="mkji-smp-total">0.0</strong>
+              </div>
+              <div class="mkji-cell" title="Arus ekuivalen per jam aktif">
+                <span>SMP / JAM</span>
+                <strong id="mkji-smp-hour">0.0</strong>
+              </div>
+              <div class="mkji-cell" title="Jam dengan volume kendaraan tertinggi">
+                <span>JAM PUNCAK</span>
+                <strong id="mkji-peak-hour">-</strong>
+              </div>
+              <div class="mkji-cell" title="Peak Hour Factor = Volume Jam Puncak / (4 × Slot 15m Tertinggi)">
+                <span>PHF</span>
+                <strong id="mkji-phf">-</strong>
+              </div>
+            </div>
+          </section>
+
+          <section class="dir-summary-card" id="dir-summary-card" aria-label="Rincian volume per arah" hidden>
+            <div class="dir-summary-head">
+              <p class="eyebrow">RINCIAN PER ARAH</p>
+              <span class="stat-sub" id="dir-summary-count"></span>
+            </div>
+            <div class="dir-summary-list" id="dir-summary-list"></div>
+          </section>
+
+          <section class="panel-block panel-hourly" aria-label="Statistik per jam">
+            <div class="panel-head">
+              <p class="eyebrow">STATISTIK PER JAM</p>
+              <div class="panel-actions">
+                <button id="btn-date-picker" class="btn-date-picker" type="button" aria-expanded="false" aria-haspopup="dialog">
+                  <span id="date-picker-label">Hari Ini</span>
+                </button>
+                <button id="btn-export-csv" class="btn-export-csv" type="button">
+                  <span>Export CSV</span>
+                </button>
+                <button id="btn-export-monthly-csv" class="btn-export-csv btn-export-monthly" type="button" title="Unduh laporan bulanan simpang">
+                  <span>CSV Bulanan</span>
+                </button>
+              </div>
+            </div>
+
+            <div id="cal-popover" class="cal-popover" role="dialog" aria-label="Pilih tanggal statistik" hidden>
+              <div class="cal-head">
+                <button id="cal-prev" class="cal-nav" type="button" aria-label="Bulan sebelumnya">&lsaquo;</button>
+                <span id="cal-month-label" class="cal-month"></span>
+                <button id="cal-next" class="cal-nav" type="button" aria-label="Bulan berikutnya">&rsaquo;</button>
+                <button id="cal-today-btn" class="cal-today-btn" type="button">Hari Ini</button>
+              </div>
+              <div class="cal-weekdays" aria-hidden="true">
+                <span>Min</span><span>Sen</span><span>Sel</span><span>Rab</span><span>Kam</span><span>Jum</span><span>Sab</span>
+              </div>
+              <div id="cal-grid" class="cal-grid"></div>
+            </div>
+
+            <div class="chart-meta">
+              <p class="col-sub" id="chart-sub">24 jam (00:00 - 23:00 WIB)</p>
+              <ul class="chart-legend" aria-label="Keterangan warna kelas kendaraan">
+                <li><i class="dot-motor"></i>Motor</li>
+                <li><i class="dot-mobil"></i>Mobil</li>
+                <li><i class="dot-truk"></i>Truk/Bus</li>
+              </ul>
+            </div>
+
+            <div class="chart-wrap">
+              <div class="chart-grid" aria-hidden="true"><span></span><span></span><span></span></div>
+              <div class="chart" id="chart" role="group" aria-label="Diagram batang kendaraan per jam"></div>
+            </div>
+            <p class="chart-axis" id="chart-axis" aria-hidden="true"></p>
+
+            <div class="slot-detail" id="slot-detail">
+              <div class="slot-detail-head">
+                <span class="slot-detail-title">DETAIL PER 15 MENIT</span>
+                <div class="slot-filters">
+                  <select id="slot-dir-select" aria-label="Filter arah"><option value="">Semua Arah</option></select>
+                  <select id="slot-hour-select" aria-label="Pilih jam"></select>
+                </div>
+              </div>
+              <table class="slot-table" aria-label="Rincian kendaraan per 15 menit">
+                <thead>
+                  <tr><th>Interval</th><th>Motor</th><th>Mobil</th><th>Truk/Bus</th><th>Total</th></tr>
+                </thead>
+                <tbody id="slot-detail-body"></tbody>
+                <tfoot id="slot-detail-foot"></tfoot>
+              </table>
+            </div>
+          </section>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <!-- Spotlight Command Palette -->
+  <div class="spotlight-modal" id="spotlight-modal" role="dialog" aria-modal="true" aria-label="Spotlight pencarian cepat" hidden>
+    <div class="spotlight-card">
+      <div class="spotlight-input-wrap">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>
+        </svg>
+        <input type="search" id="spotlight-input" placeholder="Ketik nama simpang, ID node, atau aksi (tema, kelola, peta)..." autocomplete="off">
+        <kbd class="kbd-hint">Esc</kbd>
+      </div>
+      <ul class="spotlight-list" id="spotlight-list"></ul>
+    </div>
+  </div>
+
+  <!-- CRUD Settings Modal -->
+  <div class="crud-modal" id="node-crud-modal" role="dialog" aria-modal="true" aria-labelledby="crud-modal-title" hidden>
+    <div class="crud-dialog">
+      <header class="crud-head">
+        <div>
+          <h2 id="crud-modal-title">Kelola Simpang CCTV</h2>
+          <p class="crud-sub">Tambah, edit koordinat peta, atau hapus titik pantau ATCS</p>
+        </div>
+        <button type="button" class="crud-close-btn" id="crud-close-btn" aria-label="Tutup modal">&times;</button>
+      </header>
+      <div class="crud-body">
+        <div class="crud-list-pane">
+          <div class="crud-list-top">
+            <span>DAFTAR SIMPANG</span>
+            <button type="button" class="crud-new-btn" id="crud-new-btn">+ Baru</button>
+          </div>
+          <ul class="crud-node-list" id="crud-node-list"></ul>
+        </div>
+        <form class="crud-form" id="crud-node-form">
+          <div class="crud-form-head">
+            <h3 id="crud-form-title">Tambah Simpang Baru</h3>
+            <span class="crud-mode-pill" id="crud-mode-pill">BARU</span>
+          </div>
+          <div class="crud-row-2">
+            <label class="crud-field">
+              <span>Nama Simpang *</span>
+              <input type="text" id="crud-nama" required placeholder="cth. Simpang Karanglewas">
+            </label>
+            <label class="crud-field">
+              <span>ID Node (opsional)</span>
+              <input type="text" id="crud-id" placeholder="auto (node_XX)" pattern="[A-Za-z0-9_-]{1,48}">
+            </label>
+          </div>
+          <label class="crud-field">
+            <span>URL Stream (RTSP / HLS / Device) *</span>
+            <input type="text" id="crud-source" placeholder="rtsp://{user}:{pass}@10.26.110.xxx/h264/ch1/main/av_stream">
+            <small class="crud-hint" id="crud-source-hint">Kosongkan saat edit untuk mempertahankan URL/kredensial lama.</small>
+          </label>
+          <div class="crud-coord-header">
+            <span>Koordinat Peta *</span>
+            <button type="button" class="crud-pick-btn" id="crud-pick-map-btn">Pilih Titik di Peta</button>
+          </div>
+          <div class="crud-row-2">
+            <label class="crud-field">
+              <span>Latitude</span>
+              <input type="number" step="0.000001" id="crud-lat" required placeholder="-7.424500">
+            </label>
+            <label class="crud-field">
+              <span>Longitude</span>
+              <input type="number" step="0.000001" id="crud-lng" required placeholder="109.230200">
+            </label>
+          </div>
+          <details class="crud-advanced">
+            <summary>Kalibrasi Perspektif &amp; Arah (Opsional)</summary>
+            <div class="crud-row-2">
+              <div class="crud-field">
+                <div class="crud-field-label">
+                  <label for="crud-truck-area">Truck Min Area (px&sup2;)</label>
+                  <span class="field-help">
+                    <button type="button" class="field-help-btn" aria-label="Penjelasan Truck Min Area" aria-expanded="false" aria-describedby="help-truck-area">!</button>
+                    <span class="field-help-popover" id="help-truck-area" role="tooltip">Ukuran kotak deteksi minimum agar kendaraan dianggap Truk atau Bus.</span>
+                  </span>
+                </div>
+                <input type="number" step="100" id="crud-truck-area" placeholder="14000">
+              </div>
+              <div class="crud-field">
+                <div class="crud-field-label">
+                  <label for="crud-height-ratio">Min Height Ratio</label>
+                  <span class="field-help">
+                    <button type="button" class="field-help-btn" aria-label="Penjelasan Min Height Ratio" aria-expanded="false" aria-describedby="help-height-ratio">!</button>
+                    <span class="field-help-popover" id="help-height-ratio" role="tooltip">Batas tinggi minimal kendaraan dibanding tinggi frame kamera.</span>
+                  </span>
+                </div>
+                <input type="number" step="0.005" min="0" max="1" id="crud-height-ratio" placeholder="0.06">
+              </div>
+            </div>
+            <div class="crud-row-2">
+              <div class="crud-field">
+                <label for="crud-scale-far">Scale Far</label>
+                <input type="number" step="0.01" min="0.05" id="crud-scale-far" placeholder="0.45">
+              </div>
+              <div class="crud-field">
+                <label for="crud-scale-near">Scale Near</label>
+                <input type="number" step="0.01" min="0.1" id="crud-scale-near" placeholder="1.85">
+              </div>
+            </div>
+            <div class="crud-field">
+              <label for="crud-directions">Allowed Directions (cth: up, down)</label>
+              <input type="text" id="crud-directions" placeholder="kosong = semua arah">
+            </div>
+          </details>
+          <p class="crud-status" id="crud-status" aria-live="polite"></p>
+          <div class="crud-form-actions">
+            <button type="button" class="crud-btn-secondary" id="crud-cancel-btn">Batal</button>
+            <button type="submit" class="crud-btn-primary" id="crud-submit-btn">Simpan Simpang</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+          crossorigin="" defer></script>
+  <script src="js/app.js?v=6" defer></script>
+</body>
+</html>

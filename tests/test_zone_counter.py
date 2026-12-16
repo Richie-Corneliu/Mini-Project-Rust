@@ -1466,6 +1466,389 @@ def test_double_split_vanished_track_and_subsequent_ghost_no_double_count():
     assert zc.counted_id_class[0].get(3) == "mobil"
 
 
+# ---------------------------------------------------------------------------
+# Stop-and-Go, Persistent Stationary Lock, and Overtake / Multi-Direction
+# ---------------------------------------------------------------------------
+
+def test_motion_param_validation_and_atomic_update():
+    """Invalid motion params raise ValueError; update_thresholds is atomic and handles Ellipsis None."""
+    import pytest
+
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [400, 0], [400, 400], [0, 400]]))
+    for bad in (
+        {"motion_mode": "invalid"},
+        {"motion_mode": 123},
+        {"motion_window_frames": 1},
+        {"motion_window_frames": 61},
+        {"motion_window_frames": True},
+        {"stop_speed_px": -0.1},
+        {"stop_speed_px": float("nan")},
+        {"stop_speed_px": float("inf")},
+        {"stop_speed_px": True},
+        {"stop_frames": 0},
+        {"stop_frames": False},
+        {"resume_displacement_px": -1.0},
+        {"creep_displacement_px": float("nan")},
+        {"resume_frames": 0},
+        {"move_step_px": -0.5},
+        {"stationary_lock_iou": 0.0},
+        {"stationary_lock_iou": 1.1},
+        {"stationary_lock_clear_frames": 0},
+        {"overtake_max_dist_px": -5.0},
+        {"cabin_rel_speed_px": True},
+    ):
+        with pytest.raises(ValueError):
+            ZoneCounter([zone], **bad)
+
+    zc = ZoneCounter(
+        [zone],
+        class_labels={2: "mobil"},
+        motion_mode="stop_and_go",
+        motion_window_frames=6,
+        stop_speed_px=2.0,
+        overtake_max_dist_px=120.0,
+    )
+    t = time.monotonic()
+    zc.update(_dets([[50, 50, 90, 90]], [2], tid=[1]), now=t)
+    assert zc._pos_hist[1].maxlen == 10
+
+    # Atomic failure: valid motion_mode change paired with bad stop_speed_px leaves both intact.
+    with pytest.raises(ValueError):
+        zc.update_thresholds(
+            motion_mode="legacy",
+            stop_speed_px=float("nan"),
+            overtake_max_dist_px=None,
+        )
+    assert zc.motion_mode == "stop_and_go"
+    assert zc.stop_speed_px == 2.0
+    assert zc.overtake_max_dist_px == 120.0
+
+    # Omitting overtake_max_dist_px preserves it; explicit None clears it; resizing window updates deque maxlen.
+    zc.update_thresholds(motion_window_frames=12)
+    assert zc.overtake_max_dist_px == 120.0
+    assert zc._pos_hist[1].maxlen == 13
+    assert len(zc._pos_hist[1]) == 1
+
+    zc.update_thresholds(overtake_max_dist_px=None)
+    assert zc.overtake_max_dist_px is None
+
+
+def test_legacy_mode_preserves_still_count_and_was_stationary_false():
+    """Default legacy mode keeps still_count_frames escape hatch and emits was_stationary=False."""
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [400, 0], [400, 400], [0, 400]]))
+    zc = ZoneCounter(
+        [zone],
+        class_labels={2: "mobil"},
+        motion_mode="legacy",
+        min_displacement_px=50.0,
+        still_count_frames=4,
+        still_min_conf=0.35,
+        min_track_frames=1,
+    )
+    t = time.monotonic()
+    ev = []
+    for k in range(5):
+        ev += zc.update(_dets([[100, 100, 140, 140]], [2], tid=[1]), now=t + k * 0.04)
+    assert len(ev) == 1 and zc.total == 1
+    assert ev[0]["was_stationary"] is False
+
+
+def test_stop_and_go_green_light_counts_immediately():
+    """Mode A green light: free-flowing vehicle in stop_and_go counts immediately with was_stationary=False."""
+    zone = sv.PolygonZone(polygon=np.array([[100, 200], [500, 200], [500, 500], [100, 500]]))
+    zc = ZoneCounter(
+        [zone],
+        class_labels={2: "mobil"},
+        motion_mode="stop_and_go",
+        min_displacement_px=12.0,
+    )
+    t = time.monotonic()
+    assert zc.update(_dets([[280, 120, 320, 160]], [2], tid=[1]), now=t) == []
+    ev = zc.update(_dets([[280, 220, 320, 260]], [2], tid=[1]), now=t + 0.04)
+    assert len(ev) == 1 and zc.total == 1
+    assert ev[0]["was_stationary"] is False
+
+
+def test_stop_and_go_red_light_stop_and_resume_counts_once():
+    """Stopped vehicle never auto-counts via still_count_frames; counts once when it resumes on green."""
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [500, 0], [500, 500], [0, 500]]))
+    zc = ZoneCounter(
+        [zone],
+        class_labels={2: "mobil"},
+        motion_mode="stop_and_go",
+        stop_frames=5,
+        still_count_frames=3,
+        resume_displacement_px=20.0,
+        resume_frames=3,
+        move_step_px=2.0,
+        min_displacement_px=12.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = time.monotonic()
+    for k in range(15):
+        ev = zc.update(_dets([[200, 200, 240, 240]], [2], tid=[1]), now=t + k * 0.04)
+        assert ev == []
+    assert zc._motion_state[1] == "stationary"
+    assert zc.total == 0
+
+    evs = []
+    for step in range(1, 5):
+        y = 200 + step * 7
+        evs += zc.update(_dets([[200, y, 240, y + 40]], [2], tid=[1]), now=t + (15 + step) * 0.04)
+    assert len(evs) == 1 and zc.total == 1
+    assert evs[0]["was_stationary"] is True
+
+
+def test_stop_and_go_creep_displacement_counts_while_jitter_blocked():
+    """Slow creep below move_step_px triggers creep_displacement_px; roadside jitter stays blocked."""
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [500, 0], [500, 500], [0, 500]]))
+    zc = ZoneCounter(
+        [zone],
+        class_labels={2: "mobil"},
+        motion_mode="stop_and_go",
+        stop_frames=4,
+        move_step_px=3.0,
+        stop_speed_px=2.0,
+        resume_displacement_px=22.0,
+        creep_displacement_px=20.0,
+        resume_frames=3,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = time.monotonic()
+    # Track 1 stops at y=100, then creeps 1.5px/frame (< move_step_px=3.0) past creep_displacement_px=20.
+    for k in range(6):
+        assert zc.update(_dets([[100, 100, 140, 140]], [2], tid=[1]), now=t + k * 0.04) == []
+    assert zc._motion_state[1] == "stationary"
+
+    evs = []
+    for step in range(1, 16):
+        y = 100.0 + step * 1.5
+        evs += zc.update(_dets([[100, y, 140, y + 40]], [2], tid=[1]), now=t + (6 + step) * 0.04)
+    assert len(evs) == 1 and evs[0]["was_stationary"] is True
+
+    # Track 2 jitters +-1px around (300, 300) forever and never reaches creep_displacement_px.
+    for k in range(30):
+        dx = 1.0 if k % 2 else -1.0
+        assert zc.update(_dets([[300 + dx, 300, 340 + dx, 340]], [2], tid=[2]), now=t + 2 + k * 0.04) == []
+    assert zc.total == 1
+
+
+def test_linear_perspective_scale_adjusts_motion_thresholds():
+    """1D sqrt perspective scale lowers far thresholds and raises near thresholds."""
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [600, 0], [600, 600], [0, 600]]))
+    zc = ZoneCounter(
+        [zone],
+        class_labels={2: "mobil"},
+        motion_mode="stop_and_go",
+        min_displacement_px=20.0,
+        scale_far=0.25,
+        scale_near=2.25,
+        y_ref_far=0.0,
+        y_ref_mid=300.0,
+        y_ref_near=600.0,
+    )
+    assert abs(zc._linear_perspective_scale(0.0) - 0.5) < 1e-6
+    assert abs(zc._linear_perspective_scale(600.0) - 1.5) < 1e-6
+
+    t = time.monotonic()
+    # Far vehicle (y2=54 -> lin_scale ~0.62): 14px displacement clears 20 * 0.62 = 12.4px (< unscaled 20px).
+    zc.update(_dets([[280, 0, 320, 40]], [2], tid=[1]), now=t)
+    ev_far = zc.update(_dets([[280, 14, 320, 54]], [2], tid=[1]), now=t + 0.04)
+    assert len(ev_far) == 1
+
+    # Near vehicle (y2=600 -> lin_scale=1.5): 20px displacement < 20 * 1.5 = 30px, must wait.
+    zc.update(_dets([[280, 560, 320, 600]], [2], tid=[2]), now=t + 1.0)
+    assert zc.update(_dets([[280, 540, 320, 580]], [2], tid=[2]), now=t + 1.04) == []
+    ev_near = zc.update(_dets([[280, 520, 320, 560]], [2], tid=[2]), now=t + 1.08)
+    assert len(ev_near) == 1
+
+
+def test_persistent_stationary_lock_prevents_double_count_across_long_occlusion():
+    """Counted stationary car keeps lock alive via overlapping occluder and suppresses re-ID respawn."""
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [600, 0], [600, 600], [0, 600]]))
+    zc = ZoneCounter(
+        [zone],
+        class_labels={2: "mobil", 7: "truk/bus"},
+        motion_mode="stop_and_go",
+        stop_frames=4,
+        ghost_ttl_frames=5,
+        stationary_lock_iou=0.5,
+        stationary_lock_clear_frames=6,
+        min_displacement_px=12.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = time.monotonic()
+    # Count tid=1 moving in, then stop inside zone (>= window + stop_frames) to arm stationary lock.
+    zc.update(_dets([[200, 180, 280, 260]], [2], tid=[1]), now=t)
+    assert len(zc.update(_dets([[200, 210, 280, 290]], [2], tid=[1]), now=t + 0.04)) == 1
+    for k in range(10):
+        zc.update(_dets([[200, 210, 280, 290]], [2], tid=[1]), now=t + 0.08 + k * 0.04)
+    assert 1 in zc._stationary_locks[0]
+
+    # Occluding truck tid=99 coexists with tid=1 on frame 12, then tid=1 vanishes for 10 frames:
+    # strict non-coexistence prevents tid=99 from stealing the lock while keeping last_alive_frame fresh.
+    zc.update(_dets([[200, 210, 280, 290], [195, 205, 285, 295]], [2, 7], tid=[1, 99]), now=t + 0.52)
+    for k in range(10):
+        zc.update(_dets([[195, 205, 285, 295]], [7], tid=[99]), now=t + 0.60 + k * 0.04)
+    assert 1 in zc._stationary_locks[0]
+
+    # Re-ID tid=2 spawns on the parked car's box -> suppressed via stationary lock handover.
+    zc.update(_dets([[202, 212, 282, 292]], [2], tid=[2]), now=t + 1.10)
+    ev2 = zc.update(_dets([[202, 212, 282, 292]], [2], tid=[2]), now=t + 1.14)
+    assert ev2 == [] and zc.total == 1 and zc.suppressed == 1
+    assert zc.counted_id_class[0][2] == "mobil"
+
+    # Once tid=2 clears stationary lock and no box overlaps for > clear_frames, lock expires.
+    for k in range(8):
+        zc.update(sv.Detections.empty(), now=t + 1.3 + k * 0.04)
+    assert zc._stationary_locks[0] == {}
+
+
+def test_vanished_track_strict_non_coexistence_allows_preexisting_overtaker():
+    """Overtaking car born before counted vehicle vanished is never suppressed by _match_vanished_track."""
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [800, 0], [800, 600], [0, 600]]))
+    zc = ZoneCounter(
+        [zone],
+        class_labels={2: "mobil"},
+        motion_mode="stop_and_go",
+        dedup_cooldown_sec=0.0,
+        min_displacement_px=12.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = time.monotonic()
+    # tid=1 inside zone, tid=2 overtaking from outside zone: both coexist from frame 1.
+    zc.update(_dets([[200, 100, 280, 180], [200, -150, 280, -70]], [2, 2], tid=[1, 2]), now=t)
+    ev_a = zc.update(_dets([[200, 130, 280, 210], [200, -100, 280, -20]], [2, 2], tid=[1, 2]), now=t + 0.04)
+    assert len(ev_a) == 1 and ev_a[0]["track_id"] == 1
+
+    # tid=1 vanishes; tid=2 drives right through tid=1's projected bbox and counts (born < frame_idx).
+    ev_b = zc.update(_dets([[200, 140, 280, 220]], [2], tid=[2]), now=t + 0.08)
+    assert len(ev_b) == 1 and ev_b[0]["track_id"] == 2
+    assert zc.total == 2 and zc.suppressed == 0
+
+
+def test_stop_and_go_cabin_rel_speed_and_deferred_suppression():
+    """Fast overtaking car clears truck box; matching-speed cabin defers without permanent latch."""
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [600, 0], [600, 600], [0, 600]]))
+    zc = ZoneCounter(
+        [zone],
+        class_labels={2: "mobil", 7: "truk/bus"},
+        motion_mode="stop_and_go",
+        cabin_rel_speed_px=3.0,
+        min_displacement_px=12.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = time.monotonic()
+    # Case 1: Stopped truck tid=10 + overtaking car tid=1 moving +20px/frame through truck box.
+    zc.update(_dets([[200, 200, 360, 360], [220, 150, 260, 190]], [7, 2], tid=[10, 1]), now=t)
+    ev1 = zc.update(_dets([[200, 200, 360, 360], [220, 210, 260, 250]], [7, 2], tid=[10, 1]), now=t + 0.04)
+    assert any(e["track_id"] == 1 for e in ev1)
+
+    # Case 2: Car tid=2 moves at exact same speed inside truck tid=11 -> deferred, counted once separated.
+    zc.update(_dets([[400, 100, 560, 260], [420, 120, 460, 160]], [7, 2], tid=[11, 2]), now=t + 1.0)
+    ev2 = zc.update(_dets([[400, 130, 560, 290], [420, 150, 460, 190]], [7, 2], tid=[11, 2]), now=t + 1.04)
+    assert not any(e["track_id"] == 2 for e in ev2)
+    assert zc.suppressed_cabin == 1
+    assert 2 in zc._cabin_deferred_tids and 2 not in zc._counted[0]
+
+    # Repeated overlap does not double-increment suppressed_cabin; separating lets tid=2 count.
+    zc.update(_dets([[400, 160, 560, 320], [420, 180, 460, 220]], [7, 2], tid=[11, 2]), now=t + 1.08)
+    assert zc.suppressed_cabin == 1
+    ev3 = zc.update(_dets([[400, 190, 560, 350], [320, 180, 360, 220]], [7, 2], tid=[11, 2]), now=t + 1.12)
+    assert any(e["track_id"] == 2 for e in ev3)
+
+
+def test_stop_and_go_swarm_jitter_defer_counts_low_conf_rider_once_stable():
+    """Second low-conf swarm motorcycle within dedup_radius defers without blacklist, then counts at STABLE_FRAMES."""
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [600, 0], [600, 600], [0, 600]]))
+    zc = ZoneCounter(
+        [zone],
+        class_labels={3: "motor"},
+        motion_mode="stop_and_go",
+        dedup_radius_px=50.0,
+        dedup_cooldown_sec=4.0,
+        min_displacement_px=10.0,
+        resume_displacement_px=20.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = time.monotonic()
+    zc.update(_dets([[280, 200, 300, 220]], [3], conf=[0.9], tid=[1]), now=t)
+    assert len(zc.update(_dets([[280, 230, 300, 250]], [3], conf=[0.9], tid=[1]), now=t + 0.04)) == 1
+
+    # Low-conf rider tid=2 enters inside dedup_radius=50: deferred on early frames, counts at frame 5.
+    evs = []
+    for k in range(5):
+        y = 200 + k * 8
+        evs += zc.update(_dets([[285, y, 305, y + 20]], [3], conf=[0.22], tid=[2]), now=t + 0.10 + k * 0.04)
+    assert len(evs) == 1 and evs[0]["track_id"] == 2
+    assert zc.total == 2 and zc.suppressed == 0
+
+
+def test_cross_zone_overtake_and_sliding_window_direction_fallback():
+    """Overtaking vehicle counts into best aligned directional zone; sliding-window fallback accepts post-stop turn."""
+    zones = [
+        {"name": "lane_up", "polygon": [[0, 0], [300, 0], [300, 500], [0, 500]], "allowed_directions": ["up"]},
+        {"name": "lane_down", "polygon": [[320, 0], [620, 0], [620, 500], [320, 500]], "allowed_directions": ["down"]},
+        {"name": "catch_all", "polygon": [[640, 0], [900, 0], [900, 500], [640, 500]]},
+    ]
+    zc = ZoneCounter(
+        zones,
+        class_labels={2: "mobil"},
+        motion_mode="stop_and_go",
+        allow_overtake_cross_zone=True,
+        overtake_max_dist_px=150.0,
+        min_displacement_px=12.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = time.monotonic()
+
+    # tid=1 moves DOWN while physically inside lane_up (x=250 -> dist 70px to lane_down <= 150px).
+    zc.update(_dets([[230, 100, 270, 140]], [2], tid=[1]), now=t)
+    ev1 = zc.update(_dets([[230, 140, 270, 180]], [2], tid=[1]), now=t + 0.04)
+    assert len(ev1) == 1 and ev1[0]["zone_name"] == "lane_down"
+    assert zc.suppressed_direction == 0
+
+    # tid=2 is too far from lane_down (x=50 -> dist 270px > 150px) -> rejected, never matches catch_all.
+    zc.update(_dets([[30, 100, 70, 140]], [2], tid=[2]), now=t + 1.0)
+    ev2 = zc.update(_dets([[30, 140, 70, 180]], [2], tid=[2]), now=t + 1.04)
+    assert ev2 == [] and zc.suppressed_direction == 1
+
+    # Sliding-window direction fallback: tid=3 moved sideways inside lane_up, then turns UP over recent window.
+    zc2 = ZoneCounter(
+        [{"name": "lane_up", "polygon": [[0, 0], [500, 0], [500, 500], [0, 500]], "allowed_directions": ["up"]}],
+        class_labels={2: "mobil"},
+        motion_mode="stop_and_go",
+        motion_window_frames=4,
+        stop_frames=3,
+        resume_displacement_px=10.0,
+        resume_frames=2,
+        move_step_px=2.0,
+        min_displacement_px=12.0,
+        flow_max_angle_deg=35.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    # Stop at (100, 300) first so _stop_anchor=(100, 300), then step right +60px and turn up -45px:
+    # anchor vector (60, -45) is >35deg off pure UP (suppressed vs anchor), while window vector is pure UP.
+    for k in range(4):
+        zc2.update(_dets([[80, 280, 120, 320]], [2], tid=[3]), now=t + 2.0 + k * 0.04)
+    for step in range(1, 5):
+        x = 100 + step * 15
+        zc2.update(_dets([[x - 20, 280, x + 20, 320]], [2], tid=[3]), now=t + 2.2 + step * 0.04)
+    ev3 = []
+    for step in range(1, 11):
+        y = 300 - step * 12
+        ev3 += zc2.update(_dets([[140, y - 20, 180, y + 20]], [2], tid=[3]), now=t + 2.4 + step * 0.04)
+    assert len(ev3) == 1 and ev3[0]["track_id"] == 3
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

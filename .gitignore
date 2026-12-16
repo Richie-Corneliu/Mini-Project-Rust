@@ -3,17 +3,32 @@ venv/
 env/
 .venv/
 
-# Weights & Dataset
+# Weights, Engines & Backups
 *.pt
 *.onnx
 *.engine
+*.engine.*
 *.weights
+*.bak
 runs/
 
-# Video & Large Media
+# Native binaries & CUDA/TensorRT runtime libraries
+*.dll
+*.pdb
+*.lib
+rust/**/target/
+rust/**/ort-cuda12/
+rust/**/models/
+rust/**/trt_cache/
+rust/**/training/
+
+# Video, Recordings & Scratch
 *.mp4
 *.avi
 *.mkv
+recordings/
+.playwright-mcp/
+.pytest_cache/
 
 # Runtime logs & audit output (keep the folder)
 logs/*
@@ -25,9 +40,13 @@ logs/archive/
 # live benchmark reports (manual_counter.py)
 logs/benchmarks/
 
-# Cache
+# Cache & Editor/Agent metadata
 __pycache__/
 .vscode/
+.opencode/
+.idx/
+.antigravity/
+tasks/
 
 # Secrets (commit the template, never .env)
 .env

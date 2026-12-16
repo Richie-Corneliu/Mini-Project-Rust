@@ -1,0 +1,5 @@
+{"fn": "redact_url", "args": ["rtsp://cam/stream"]}
+{"fn": "redact_url", "args": ["rtsp://admin:SecretPass123@10.26.110.126/h264"]}
+{"fn": "redact_url", "args": ["rtsp://admin:p@ss:123@10.26.110.126/h264"]}
+{"fn": "redact_url", "args": [0]}
+{"fn": "redact_url", "args": ["rtsp://secretuser:SuperSecret99@10.0.0.1/ch1"]}

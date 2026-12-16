@@ -6,6 +6,7 @@ antarmuka `tkinter` (`ATCSControlPanelApp`) agar dapat diuji secara headless.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import signal
 import socket
@@ -30,8 +31,39 @@ STATE_STARTING = "STARTING"
 STATE_RUNNING = "RUNNING"
 
 DEFAULT_HEALTH_URL = "http://127.0.0.1:8000/api/v1/traffic-data"
+DEFAULT_TELEMETRY_URL = "http://127.0.0.1:8000/api/v1/system/telemetry"
 DEFAULT_SHUTDOWN_URL = "http://127.0.0.1:8000/api/v1/system/shutdown"
 DEFAULT_DASHBOARD_URL = "http://127.0.0.1:8000"
+
+ENGINE_RUST = "rust"
+ENGINE_RUST_SIM = "rust_sim"
+ENGINE_PYTHON = "python"
+ENGINE_LABELS = {
+    ENGINE_RUST: "Rust Native (RTSP / GPU)",
+    ENGINE_RUST_SIM: "Rust Simulasi (Offline)",
+    ENGINE_PYTHON: "Python Legacy (main.py)",
+}
+
+
+def find_rust_binary(project_root: Path) -> Path | None:
+    """Locate compiled native Rust atcs-rs executable (release preferred)."""
+    for profile in ("release", "debug"):
+        cand = project_root / "rust" / "atcs-rs" / "target" / profile / "atcs-rs.exe"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def default_fetch_telemetry(url: str = DEFAULT_TELEMETRY_URL, timeout: float = 1.0) -> dict | None:
+    """Fetch optional /api/v1/system/telemetry JSON from running server."""
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if 200 <= getattr(resp, "status", 200) < 300:
+                return json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    return None
 
 POLL_INTERVAL_MS = 2000
 
@@ -183,8 +215,8 @@ def _default_project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def load_node_choices(project_root: Path | str | None = None) -> list[tuple[str, str]]:
-    """Read (node_id, nama) pairs from config/nodes.yaml; return [] on error."""
+def _load_raw_nodes(project_root: Path | str | None = None) -> list[dict]:
+    """Read node dicts from config/nodes.yaml; return [] on error."""
     if yaml is None:
         return []
     root = Path(project_root) if project_root else _default_project_root()
@@ -195,21 +227,47 @@ def load_node_choices(project_root: Path | str | None = None) -> list[tuple[str,
         raw = yaml.safe_load(nodes_file.read_text(encoding="utf-8"))
     except Exception:
         return []
-    if not isinstance(raw, dict):
-        return []
-    entries = raw.get("nodes")
+    entries = raw.get("nodes") if isinstance(raw, dict) else None
     if not isinstance(entries, list):
         return []
+    return [item for item in entries if isinstance(item, dict) and str(item.get("id") or "").strip()]
+
+
+def load_node_choices(project_root: Path | str | None = None) -> list[tuple[str, str]]:
+    """Read (node_id, nama) pairs from config/nodes.yaml; return [] on error."""
     out: list[tuple[str, str]] = []
-    for item in entries:
-        if not isinstance(item, dict) or not item.get("id"):
-            continue
+    for item in _load_raw_nodes(project_root):
         nid = str(item["id"]).strip()
-        if not nid:
-            continue
         nama = str(item.get("nama") or nid).strip() or nid
         out.append((nid, nama))
     return out
+
+
+def load_node_zone_choices(
+    project_root: Path | str | None = None,
+) -> dict[str, list[tuple[str, str]]]:
+    """Read {node_id: [(zone_name, direction), ...]} from config/nodes.yaml."""
+    out: dict[str, list[tuple[str, str]]] = {}
+    for item in _load_raw_nodes(project_root):
+        nid = str(item["id"]).strip()
+        raw_zones = item.get("zones")
+        zones_out: list[tuple[str, str]] = []
+        if isinstance(raw_zones, list):
+            total = len(raw_zones)
+            for idx, z in enumerate(raw_zones):
+                default_name = "Utama" if total == 1 else f"Zona {idx + 1}"
+                if isinstance(z, dict):
+                    zname = str(z.get("name") or default_name).strip() or default_name
+                    zdir = str(z.get("direction") or "all").strip().lower() or "all"
+                else:
+                    zname = default_name
+                    zdir = "all"
+                zones_out.append((zname, zdir))
+        out[nid] = zones_out
+    return out
+
+
+ALL_ZONES_LABEL = "Semua Zona (Total Node)"
 
 
 def format_node_choice(node_id: str, nama: str) -> str:
@@ -217,6 +275,13 @@ def format_node_choice(node_id: str, nama: str) -> str:
     nid = str(node_id).strip()
     label = str(nama or nid).strip() or nid
     return f"{nid} - {label}" if label != nid else nid
+
+
+def format_zone_choice(zone_name: str, direction: str = "all") -> str:
+    """Format zone entry for Combobox display."""
+    zname = str(zone_name).strip()
+    zdir = str(direction or "all").strip().lower()
+    return f"{zname} ({zdir})" if zdir and zdir != "all" else zname
 
 
 class ATCSController:
@@ -237,21 +302,30 @@ class ATCSController:
         clock=None,
         sleeper=None,
         stop_timeout_sec: float = 10.0,
+        engine_mode: str | None = None,
+        telemetry_fetcher=None,
+        telemetry_url: str = DEFAULT_TELEMETRY_URL,
     ) -> None:
         self.project_root = Path(project_root) if project_root else _default_project_root()
         self.health_url = health_url
+        self.telemetry_url = telemetry_url
         self.shutdown_url = shutdown_url
         self.dashboard_url = dashboard_url
         self.logs_dir = self.project_root / "logs"
         self.pid_file = self.logs_dir / "atcs.pid"
         self.stdout_log = self.logs_dir / "launcher_stdout.log"
         self.stderr_log = self.logs_dir / "launcher_stderr.log"
-        self.python_exe = self.project_root / "env" / "Scripts" / "python.exe"
+        env_python = self.project_root / "env" / "Scripts" / "python.exe"
+        venv_python = self.project_root / ".venv" / "Scripts" / "python.exe"
+        self.python_exe = env_python if env_python.exists() else venv_python
+        self.rust_exe = find_rust_binary(self.project_root)
+        self.engine_mode = engine_mode or (ENGINE_RUST if self.rust_exe else ENGINE_PYTHON)
         self.main_script = self.project_root / "main.py"
         self.manual_script = self.project_root / "scripts" / "manual_counter.py"
         self.manual_log = self.logs_dir / "manual_counter.log"
 
         self._health_checker = health_checker or default_check_health
+        self._telemetry_fetcher = telemetry_fetcher or default_fetch_telemetry
         self._shutdown_poster = shutdown_poster or default_post_shutdown
         self._custom_spawner = process_spawner
         self._custom_manual_spawner = manual_spawner
@@ -266,6 +340,7 @@ class ATCSController:
         self._proc = None
         self._manual_proc = None
         self.manual_node_id: str | None = None
+        self.manual_zone: str | None = None
         self._pending_browser_open = False
         self.last_error = ""
         self.last_checked_at = "--:--:--"
@@ -290,14 +365,27 @@ class ATCSController:
         except OSError:
             pass
 
+    def build_server_cmd(self, mode: str | None = None) -> list[str]:
+        """Build command-line arguments for selected server engine mode."""
+        chosen = mode or self.engine_mode
+        if chosen in (ENGINE_RUST, ENGINE_RUST_SIM):
+            rust_bin = self.rust_exe or find_rust_binary(self.project_root)
+            if rust_bin:
+                cmd = [str(rust_bin), "--api", "--multi"]
+                if chosen == ENGINE_RUST_SIM:
+                    cmd.append("--simulate")
+                return cmd
+        return [str(self.python_exe), "main.py", "--api", "--multi"]
+
     def _spawn_default(self):
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        cmd = self.build_server_cmd()
         out_f = open(self.stdout_log, "a", encoding="utf-8")
         err_f = open(self.stderr_log, "a", encoding="utf-8")
         try:
             return subprocess.Popen(
-                [str(self.python_exe), "main.py", "--api", "--multi"],
+                cmd,
                 cwd=str(self.project_root),
                 stdout=out_f,
                 stderr=err_f,
@@ -321,6 +409,7 @@ class ATCSController:
     def refresh_status(self) -> dict:
         """Poll backend health and update state machine."""
         healthy = bool(self._health_checker(self.health_url))
+        telemetry = self._telemetry_fetcher(self.telemetry_url) if healthy else None
         checked_at = time.strftime("%H:%M:%S")
         manual_running = self.is_manual_counting_running()
         with self._lock:
@@ -338,6 +427,8 @@ class ATCSController:
                     "checked_at": checked_at,
                     "manual_running": manual_running,
                     "manual_node_id": self.manual_node_id,
+                    "manual_zone": self.manual_zone,
+                    "telemetry": telemetry,
                 }
 
             if self.state == STATE_STARTING:
@@ -358,6 +449,7 @@ class ATCSController:
                     "checked_at": checked_at,
                     "manual_running": manual_running,
                     "manual_node_id": self.manual_node_id,
+                    "manual_zone": self.manual_zone,
                 }
 
             pid = self.read_pid()
@@ -374,6 +466,7 @@ class ATCSController:
                 "checked_at": checked_at,
                 "manual_running": manual_running,
                 "manual_node_id": self.manual_node_id,
+                "manual_zone": self.manual_zone,
             }
 
     def start(self) -> dict:
@@ -416,26 +509,39 @@ class ATCSController:
                 }
 
             if self._custom_spawner is None:
-                if not self.python_exe.is_file():
-                    self.state = STATE_OFF
-                    self.last_error = f"Python env tidak ditemukan: {self.python_exe}"
-                    return {
-                        "ok": False,
-                        "state": STATE_OFF,
-                        "already_running": False,
-                        "open_browser": False,
-                        "message": self.last_error,
-                    }
-                if not self.main_script.is_file():
-                    self.state = STATE_OFF
-                    self.last_error = f"File main.py tidak ditemukan: {self.main_script}"
-                    return {
-                        "ok": False,
-                        "state": STATE_OFF,
-                        "already_running": False,
-                        "open_browser": False,
-                        "message": self.last_error,
-                    }
+                if self.engine_mode in (ENGINE_RUST, ENGINE_RUST_SIM):
+                    self.rust_exe = find_rust_binary(self.project_root)
+                    if not self.rust_exe:
+                        self.state = STATE_OFF
+                        self.last_error = "Binary Rust atcs-rs.exe tidak ditemukan. Build dengan cargo build --release."
+                        return {
+                            "ok": False,
+                            "state": STATE_OFF,
+                            "already_running": False,
+                            "open_browser": False,
+                            "message": self.last_error,
+                        }
+                else:
+                    if not self.python_exe.is_file():
+                        self.state = STATE_OFF
+                        self.last_error = f"Python env tidak ditemukan: {self.python_exe}"
+                        return {
+                            "ok": False,
+                            "state": STATE_OFF,
+                            "already_running": False,
+                            "open_browser": False,
+                            "message": self.last_error,
+                        }
+                    if not self.main_script.is_file():
+                        self.state = STATE_OFF
+                        self.last_error = f"File main.py tidak ditemukan: {self.main_script}"
+                        return {
+                            "ok": False,
+                            "state": STATE_OFF,
+                            "already_running": False,
+                            "open_browser": False,
+                            "message": self.last_error,
+                        }
 
             try:
                 proc = (
@@ -521,7 +627,11 @@ class ATCSController:
             "forced": forced,
         }
 
-    def build_manual_counting_cmd(self, node_id: str | None = None) -> list[str]:
+    def build_manual_counting_cmd(
+        self,
+        node_id: str | None = None,
+        zone_name: str | None = None,
+    ) -> list[str]:
         """Build command-line arguments for scripts/manual_counter.py."""
         cmd = [
             str(self.python_exe),
@@ -532,6 +642,9 @@ class ATCSController:
         nid = str(node_id).strip() if node_id else ""
         if nid:
             cmd.extend(["--node", nid])
+        zname = str(zone_name).strip() if zone_name else ""
+        if zname:
+            cmd.extend(["--zone", zname])
         return cmd
 
     def _spawn_manual_default(self, cmd: list[str]):
@@ -562,12 +675,19 @@ class ATCSController:
                 pass
             self._manual_proc = None
             self.manual_node_id = None
+            self.manual_zone = None
             return False
 
-    def start_manual_counting(self, node_id: str | None = None) -> dict:
-        """Launch scripts/manual_counter.py for the selected node without duplicates."""
+    def start_manual_counting(
+        self,
+        node_id: str | None = None,
+        zone_name: str | None = None,
+    ) -> dict:
+        """Launch scripts/manual_counter.py for the selected node/zone without duplicates."""
         clean_node = str(node_id).strip() if node_id else ""
         target_node = clean_node or None
+        clean_zone = str(zone_name).strip() if zone_name else ""
+        target_zone = clean_zone or None
         with self._lock:
             if self._manual_proc is not None:
                 try:
@@ -577,12 +697,14 @@ class ATCSController:
                             "running": True,
                             "already_running": True,
                             "node_id": self.manual_node_id,
+                            "zone": self.manual_zone,
                             "message": "Jendela Manual Counting sudah berjalan.",
                         }
                 except Exception:
                     pass
                 self._manual_proc = None
                 self.manual_node_id = None
+                self.manual_zone = None
 
             if self._custom_manual_spawner is None:
                 if not self.python_exe.is_file():
@@ -591,6 +713,7 @@ class ATCSController:
                         "running": False,
                         "already_running": False,
                         "node_id": None,
+                        "zone": None,
                         "message": f"Python env tidak ditemukan: {self.python_exe}",
                     }
                 if not self.manual_script.is_file():
@@ -599,10 +722,11 @@ class ATCSController:
                         "running": False,
                         "already_running": False,
                         "node_id": None,
+                        "zone": None,
                         "message": f"File manual_counter.py tidak ditemukan: {self.manual_script}",
                     }
 
-            cmd = self.build_manual_counting_cmd(target_node)
+            cmd = self.build_manual_counting_cmd(target_node, zone_name=target_zone)
             try:
                 proc = (
                     self._custom_manual_spawner(cmd, self.project_root)
@@ -615,17 +739,20 @@ class ATCSController:
                     "running": False,
                     "already_running": False,
                     "node_id": None,
+                    "zone": None,
                     "message": f"Gagal membuka Manual Counting: {exc}",
                 }
 
             self._manual_proc = proc
             self.manual_node_id = target_node
+            self.manual_zone = target_zone
             return {
                 "ok": True,
                 "running": True,
                 "already_running": False,
                 "pid": getattr(proc, "pid", None),
                 "node_id": target_node,
+                "zone": target_zone,
                 "cmd": cmd,
                 "message": "Jendela Manual Counting dibuka.",
             }
@@ -636,6 +763,7 @@ class ATCSController:
             proc = self._manual_proc
             self._manual_proc = None
             self.manual_node_id = None
+            self.manual_zone = None
         if proc is None:
             return False
         try:
@@ -678,7 +806,10 @@ class ATCSControlPanelApp:
         self._poll_after_id: str | None = None
         self._closing = False
         self._node_choices = load_node_choices(self.controller.project_root)
+        self._node_zones_map = load_node_zone_choices(self.controller.project_root)
+        self._nodes_yaml_mtime = self._read_nodes_mtime()
         self._choice_to_node_id: dict[str, str | None] = {}
+        self._choice_to_zone_name: dict[str, str | None] = {}
 
         self._configure_window()
         self._build_ui()
@@ -693,9 +824,16 @@ class ATCSControlPanelApp:
         self._trigger_poll()
         self._schedule_next_poll()
 
+    def _read_nodes_mtime(self) -> float | None:
+        nodes_file = self.controller.project_root / "config" / "nodes.yaml"
+        try:
+            return os.path.getmtime(nodes_file)
+        except OSError:
+            return None
+
     def _configure_window(self) -> None:
-        self.root.title("Smart ATCS Banyumas - Panel Kontrol")
-        width, height = 460, 455
+        self.root.title("Smart ATCS Banyumas - Rust - Panel Kontrol")
+        width, height = 460, 530
         self.root.configure(bg=THEME["bg"])
         self.root.resizable(False, False)
         screen_w = self.root.winfo_screenwidth()
@@ -714,7 +852,7 @@ class ATCSControlPanelApp:
 
         tk.Label(
             header_inner,
-            text="SMART ATCS BANYUMAS",
+            text="SMART ATCS BANYUMAS - RUST",
             bg=THEME["header"],
             fg="#ffffff",
             font=("Segoe UI", 13, "bold"),
@@ -820,6 +958,29 @@ class ATCSControlPanelApp:
         )
         self.btn_off.grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
+        engine_row = tk.Frame(body, bg=THEME["bg"])
+        engine_row.pack(fill="x", pady=(0, 10))
+        tk.Label(
+            engine_row,
+            text="MODE ENGINE:",
+            bg=THEME["bg"],
+            fg=THEME["ink_muted"],
+            font=("Segoe UI", 8, "bold"),
+        ).pack(side="left", padx=(0, 8))
+        self._label_to_engine = {v: k for k, v in ENGINE_LABELS.items()}
+        self.engine_var = tk.StringVar(
+            value=ENGINE_LABELS.get(self.controller.engine_mode, ENGINE_LABELS[ENGINE_PYTHON])
+        )
+        self.engine_combo = ttk.Combobox(
+            engine_row,
+            textvariable=self.engine_var,
+            values=list(ENGINE_LABELS.values()),
+            state="readonly",
+            font=("Segoe UI", 9),
+        )
+        self.engine_combo.pack(side="left", fill="x", expand=True)
+        self.engine_combo.bind("<<ComboboxSelected>>", self._on_engine_change)
+
         self.btn_dashboard = tk.Button(
             body,
             text="Buka WebGIS Dashboard",
@@ -899,32 +1060,58 @@ class ATCSControlPanelApp:
             selectforeground=[("readonly", THEME["ink"])],
         )
 
-        manual_row = tk.Frame(manual_inner, bg=THEME["card"])
-        manual_row.pack(fill="x")
+        manual_node_row = tk.Frame(manual_inner, bg=THEME["card"])
+        manual_node_row.pack(fill="x", pady=(0, 6))
 
-        combo_values = [
-            format_node_choice(nid, nama) for nid, nama in self._node_choices
-        ]
-        self._choice_to_node_id = {
-            format_node_choice(nid, nama): nid for nid, nama in self._node_choices
-        }
-        if not combo_values:
-            combo_values = ["(Otomatis / Default)"]
-            self._choice_to_node_id["(Otomatis / Default)"] = None
+        tk.Label(
+            manual_node_row,
+            text="Simpang",
+            bg=THEME["card"],
+            fg=THEME["ink_secondary"],
+            font=("Segoe UI", 8),
+            width=7,
+            anchor="w",
+        ).pack(side="left")
 
-        self.manual_node_var = tk.StringVar(value=combo_values[0])
+        self.manual_node_var = tk.StringVar(value="")
         self.manual_combo = ttk.Combobox(
-            manual_row,
+            manual_node_row,
             textvariable=self.manual_node_var,
-            values=combo_values,
+            values=[],
             state="readonly",
             style="ATCS.TCombobox",
             font=("Segoe UI", 9),
         )
-        self.manual_combo.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.manual_combo.pack(side="left", fill="x", expand=True)
+        self.manual_combo.bind("<<ComboboxSelected>>", self._on_manual_node_changed)
+        self._apply_node_choices_to_combo(preserve_node=False)
+
+        manual_zone_row = tk.Frame(manual_inner, bg=THEME["card"])
+        manual_zone_row.pack(fill="x")
+
+        tk.Label(
+            manual_zone_row,
+            text="Zona",
+            bg=THEME["card"],
+            fg=THEME["ink_secondary"],
+            font=("Segoe UI", 8),
+            width=7,
+            anchor="w",
+        ).pack(side="left")
+
+        self.manual_zone_var = tk.StringVar(value=ALL_ZONES_LABEL)
+        self.manual_zone_combo = ttk.Combobox(
+            manual_zone_row,
+            textvariable=self.manual_zone_var,
+            values=[ALL_ZONES_LABEL],
+            state="readonly",
+            style="ATCS.TCombobox",
+            font=("Segoe UI", 9),
+        )
+        self.manual_zone_combo.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
         self.btn_manual = tk.Button(
-            manual_row,
+            manual_zone_row,
             text="Manual Counting",
             command=self._handle_manual_counting_click,
             bg=THEME["btn_manual"],
@@ -940,6 +1127,7 @@ class ATCSControlPanelApp:
             cursor="hand2",
         )
         self.btn_manual.pack(side="right")
+        self._refresh_manual_zone_combo()
 
         bottom_bar = tk.Frame(self.root, bg=THEME["bottom_bar"], height=28)
         bottom_bar.pack(fill="x", side="bottom")
@@ -965,12 +1153,17 @@ class ATCSControlPanelApp:
         )
         self.last_check_label.pack(side="right", padx=12)
 
+    def _on_engine_change(self, _event=None) -> None:
+        chosen = self._label_to_engine.get(self.engine_var.get(), ENGINE_PYTHON)
+        self.controller.engine_mode = chosen
+
     def _render_state(
         self,
         state: str,
         detail: str = "",
         checked_at: str | None = None,
         action_note: str | None = None,
+        telemetry: dict | None = None,
     ) -> None:
         meta = STATUS_META.get(state, STATUS_META[STATE_OFF])
         self.status_card.configure(highlightbackground=meta["accent"])
@@ -987,9 +1180,15 @@ class ATCSControlPanelApp:
         if detail:
             detail_text = detail
         elif state == STATE_RUNNING:
+            ep_txt = ""
+            if isinstance(telemetry, dict) and telemetry.get("engine"):
+                ep = str(telemetry.get("engine"))
+                ms = telemetry.get("avg_batch_ms", 0)
+                w = telemetry.get("active_workers", 0)
+                ep_txt = f"\nEngine: {ep}  |  {ms} ms  |  {w} worker"
             detail_text = (
                 f"Akses lokal: {self.controller.dashboard_url}  |  "
-                f"LAN: http://{self.lan_ip}:8000"
+                f"LAN: http://{self.lan_ip}:8000{ep_txt}"
             )
         elif state == STATE_STARTING:
             detail_text = (
@@ -998,6 +1197,11 @@ class ATCSControlPanelApp:
         else:
             detail_text = "Tekan tombol ON untuk menjalankan server dan kamera."
         self.detail_label.configure(text=detail_text)
+
+        if hasattr(self, "engine_combo"):
+            self.engine_combo.configure(
+                state="readonly" if (state == STATE_OFF and not self._busy_action) else "disabled"
+            )
 
         if self._busy_action:
             self._set_button_state(self.btn_on, False, THEME["btn_on"])
@@ -1032,6 +1236,66 @@ class ATCSControlPanelApp:
                 cursor="arrow",
             )
 
+    def _refresh_manual_zone_combo(self, preserve_zone: bool = False) -> None:
+        node_id = self._choice_to_node_id.get(self.manual_node_var.get())
+        prev_zone = (
+            self._choice_to_zone_name.get(self.manual_zone_var.get())
+            if preserve_zone
+            else None
+        )
+        zones = self._node_zones_map.get(node_id or "", [])
+        values = [ALL_ZONES_LABEL]
+        mapping: dict[str, str | None] = {ALL_ZONES_LABEL: None}
+        for zname, zdir in zones:
+            label = format_zone_choice(zname, zdir)
+            if label in mapping:
+                label = f"{label} #{len(mapping)}"
+            values.append(label)
+            mapping[label] = zname
+        self._choice_to_zone_name = mapping
+        self.manual_zone_combo.configure(values=values)
+        selected_label = next(
+            (lbl for lbl, zn in mapping.items() if prev_zone is not None and zn == prev_zone),
+            values[0],
+        )
+        self.manual_zone_var.set(selected_label)
+
+    def _on_manual_node_changed(self, _event=None) -> None:
+        self._maybe_reload_nodes_yaml()
+        self._refresh_manual_zone_combo(preserve_zone=False)
+
+    def _apply_node_choices_to_combo(self, preserve_node: bool = True) -> None:
+        prev_node = (
+            self._choice_to_node_id.get(self.manual_node_var.get())
+            if preserve_node
+            else None
+        )
+        combo_values = [
+            format_node_choice(nid, nama) for nid, nama in self._node_choices
+        ]
+        self._choice_to_node_id = {
+            format_node_choice(nid, nama): nid for nid, nama in self._node_choices
+        }
+        if not combo_values:
+            combo_values = ["(Otomatis / Default)"]
+            self._choice_to_node_id["(Otomatis / Default)"] = None
+        self.manual_combo.configure(values=combo_values)
+        selected = next(
+            (lbl for lbl, nid in self._choice_to_node_id.items() if prev_node and nid == prev_node),
+            combo_values[0],
+        )
+        self.manual_node_var.set(selected)
+
+    def _maybe_reload_nodes_yaml(self) -> None:
+        mtime = self._read_nodes_mtime()
+        if mtime == self._nodes_yaml_mtime:
+            return
+        self._nodes_yaml_mtime = mtime
+        self._node_choices = load_node_choices(self.controller.project_root)
+        self._node_zones_map = load_node_zone_choices(self.controller.project_root)
+        self._apply_node_choices_to_combo(preserve_node=True)
+        self._refresh_manual_zone_combo(preserve_zone=True)
+
     def _render_manual_state(self, running: bool, note: str = "") -> None:
         if running:
             self.btn_manual.configure(
@@ -1041,6 +1305,7 @@ class ATCSControlPanelApp:
                 cursor="arrow",
             )
             self.manual_combo.configure(state="disabled")
+            self.manual_zone_combo.configure(state="disabled")
             self.manual_status_label.configure(
                 text=note or "● Sedang berjalan",
                 fg=THEME["yellow"],
@@ -1053,6 +1318,7 @@ class ATCSControlPanelApp:
                 cursor="hand2",
             )
             self.manual_combo.configure(state="readonly")
+            self.manual_zone_combo.configure(state="readonly")
             self.manual_status_label.configure(
                 text=note,
                 fg="#ef4444" if note else THEME["ink_secondary"],
@@ -1061,7 +1327,8 @@ class ATCSControlPanelApp:
     def _handle_manual_counting_click(self) -> None:
         selected_label = self.manual_node_var.get()
         node_id = self._choice_to_node_id.get(selected_label)
-        res = self.controller.start_manual_counting(node_id)
+        zone_name = self._choice_to_zone_name.get(self.manual_zone_var.get())
+        res = self.controller.start_manual_counting(node_id, zone_name=zone_name)
         if res.get("ok"):
             self._render_manual_state(True)
         elif res.get("already_running"):
@@ -1118,8 +1385,11 @@ class ATCSControlPanelApp:
             res["state"],
             detail=res.get("error", ""),
             checked_at=res.get("checked_at"),
+            telemetry=res.get("telemetry"),
         )
         self._render_manual_state(bool(res.get("manual_running")))
+        if not res.get("manual_running"):
+            self._maybe_reload_nodes_yaml()
         if res.get("just_started"):
             self._open_dashboard()
 

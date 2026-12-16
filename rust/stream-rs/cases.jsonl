@@ -1,0 +1,17 @@
+{"fn": "redact_url", "args": [["a", 1]], "ok": "['a', 1]", "post": true}
+{"fn": "redact_url", "args": [0], "ok": "0", "post": true}
+{"fn": "redact_url", "args": [[]], "ok": "[]", "post": true}
+{"fn": "redact_url", "args": [null], "ok": "None", "post": true}
+{"fn": "redact_url", "args": [{"a": {"b": "c"}}], "ok": "{'a': {'b': 'c'}}", "post": true}
+{"fn": "redact_url", "args": [{"a": "b"}], "ok": "{'a': 'b'}", "post": true}
+{"fn": "redact_url", "args": [true], "ok": "True", "post": true}
+{"fn": "redact_url", "args": [{}], "ok": "{}", "post": true}
+{"fn": "redact_url", "args": ["x"], "ok": "x", "post": true}
+{"fn": "redact_url", "args": [{"zebra": 1, "apple": 2, "10": 3, "2": 4, "é": 5, "Apple": 6}], "ok": "{'zebra': 1, 'apple': 2, '10': 3, '2': 4, 'é': 5, 'Apple': 6}", "post": true}
+{"fn": "redact_url", "args": [{"n": 9007199254740993, "f": 1e+21, "t": 0.1, "neg": -7}], "ok": "{'n': 9007199254740993, 'f': 1e+21, 't': 0.1, 'neg': -7}", "post": true}
+{"fn": "redact_url", "args": [[3, 1, 2]], "ok": "[3, 1, 2]", "post": true}
+{"fn": "redact_url", "args": ["rtsp://cam/stream"], "ok": "rtsp://cam/stream", "post": true}
+{"fn": "redact_url", "args": ["rtsp://admin:SecretPass123@10.26.110.126/h264"], "ok": "rtsp://***:***@10.26.110.126/h264", "post": true}
+{"fn": "redact_url", "args": ["rtsp://admin:p@ss:123@10.26.110.126/h264"], "ok": "rtsp://***:***@10.26.110.126/h264", "post": true}
+{"fn": "redact_url", "args": [0], "ok": "0", "post": true}
+{"fn": "redact_url", "args": ["rtsp://secretuser:SuperSecret99@10.0.0.1/ch1"], "ok": "rtsp://***:***@10.0.0.1/ch1", "post": true}
