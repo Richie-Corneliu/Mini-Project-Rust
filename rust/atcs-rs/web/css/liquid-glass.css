@@ -1510,6 +1510,7 @@ button {
 
 .panel-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
@@ -1528,6 +1529,17 @@ button {
 
 .btn-date-picker:hover, .btn-export-csv:hover {
   background: var(--surface-pill-hover);
+}
+
+.btn-export-xlsx {
+  background: var(--status-ok-bg);
+  border-color: var(--status-ok);
+  color: var(--status-ok);
+}
+
+.btn-export-xlsx:hover {
+  background: var(--status-ok-bg);
+  filter: brightness(1.08);
 }
 
 .btn-export-monthly {

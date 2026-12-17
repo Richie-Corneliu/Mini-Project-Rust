@@ -2,6 +2,7 @@ pub mod api;
 pub mod config;
 pub mod detector;
 pub mod renderer;
+pub mod report_xlsx;
 pub mod sim;
 pub mod state;
 pub mod stats;

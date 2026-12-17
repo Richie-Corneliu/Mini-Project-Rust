@@ -25,6 +25,7 @@ use crate::config::{
     CanonicalZone, RawNode, create_node_entry, delete_node_entry, normalize_zones,
     save_zones_entry, set_node_enabled_entry, update_node_entry,
 };
+use crate::report_xlsx::{NodeReportInput, build_node_daily_xlsx};
 use crate::state::{
     AppState, NodeLiveState, PREVIEW_TTL_SEC, PublicNodeState, WorkerControlEvent,
     build_historical_state, build_public_state,
@@ -104,6 +105,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/nodes/{node_id}/export-csv",
             get(export_node_csv),
+        )
+        .route("/api/v1/export-xlsx/{node_id}", get(export_node_xlsx))
+        .route(
+            "/api/v1/nodes/{node_id}/export-xlsx",
+            get(export_node_xlsx),
         )
         .route("/api/v1/export-monthly-summary-csv", get(export_monthly_summary_csv))
         .route("/api/v1/export-monthly-csv/{node_id}", get(export_monthly_node_csv))
@@ -953,12 +959,12 @@ fn ordered_node_directions(
     ordered
 }
 
-async fn export_node_csv(
-    State(state): State<AppState>,
-    Path(node_id): Path<String>,
-    Query(q): Query<DateQuery>,
-) -> Result<Response, ApiError> {
-    if let Some(ref d) = q.date
+async fn resolve_node_export_input(
+    state: &AppState,
+    node_id: &str,
+    date: Option<String>,
+) -> Result<NodeReportInput, ApiError> {
+    if let Some(ref d) = date
         && !is_valid_date(d)
     {
         return Err(err_resp(
@@ -967,57 +973,72 @@ async fn export_node_csv(
         ));
     }
     let today = today_wib();
-    let target_date = q.date.unwrap_or_else(|| today.clone());
-    let reg_map = registry_map(&state);
+    let target_date = date.unwrap_or_else(|| today.clone());
+    let reg_map = registry_map(state);
 
-    let (motor, mobil, truk, slots, starts): (
+    let (motor, mobil, truk, by_direction, hourly_counts, slot_counts, session_starts): (
         u64,
         u64,
         u64,
+        HashMap<String, ClassCounts>,
+        HashMap<String, BucketCounts>,
         HashMap<String, BucketCounts>,
         Vec<String>,
     ) = if target_date == today {
-        let st_opt = state.inner.nodes_state.read().await.get(&node_id).cloned();
+        let st_opt = state.inner.nodes_state.read().await.get(node_id).cloned();
         if let Some(st) = st_opt {
             (
                 st.motor,
                 st.mobil,
                 st.truk,
+                st.by_direction,
+                st.hourly_counts,
                 st.slot_counts,
                 st.session_starts,
             )
         } else if let Some(doc) = state.inner.stats_store.load_date(&target_date)
-            && let Some(nd) = doc.nodes.get(&node_id)
+            && let Some(nd) = doc.nodes.get(node_id)
         {
             (
                 nd.counts.motor,
                 nd.counts.mobil,
                 nd.counts.truk,
+                nd.by_direction.clone(),
+                nd.hourly_counts.clone(),
                 nd.slot_counts.clone(),
                 nd.session_starts.clone(),
             )
-        } else if reg_map.contains_key(&node_id) {
-            (0, 0, 0, HashMap::new(), Vec::new())
+        } else if reg_map.contains_key(node_id) {
+            (0, 0, 0, HashMap::new(), HashMap::new(), HashMap::new(), Vec::new())
         } else {
             return Err(err_resp(StatusCode::NOT_FOUND, "Node not found"));
         }
     } else if let Some(doc) = state.inner.stats_store.load_date(&target_date)
-        && let Some(nd) = doc.nodes.get(&node_id)
+        && let Some(nd) = doc.nodes.get(node_id)
     {
         (
             nd.counts.motor,
             nd.counts.mobil,
             nd.counts.truk,
+            nd.by_direction.clone(),
+            nd.hourly_counts.clone(),
             nd.slot_counts.clone(),
             nd.session_starts.clone(),
         )
-    } else if reg_map.contains_key(&node_id) {
-        (0, 0, 0, HashMap::new(), Vec::new())
+    } else if reg_map.contains_key(node_id) {
+        (0, 0, 0, HashMap::new(), HashMap::new(), HashMap::new(), Vec::new())
     } else {
         return Err(err_resp(StatusCode::NOT_FOUND, "Node not found"));
     };
 
-    let reg_node = reg_map.get(&node_id);
+    let reg_node = reg_map.get(node_id);
+    let node_name = reg_node
+        .and_then(|n| n.nama.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(node_id)
+        .to_string();
+
     let mut zone_order: Vec<String> = Vec::new();
     if let Some(rn) = reg_node
         && let Some(raw_z) = &rn.zones
@@ -1030,6 +1051,72 @@ async fn export_node_csv(
             }
         }
     }
+
+    Ok(NodeReportInput {
+        node_id: node_id.to_string(),
+        node_name,
+        target_date,
+        motor,
+        mobil,
+        truk,
+        by_direction,
+        hourly_counts,
+        slot_counts,
+        session_starts,
+        zone_order,
+    })
+}
+
+async fn export_node_xlsx(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    Query(q): Query<DateQuery>,
+) -> Result<Response, ApiError> {
+    let report_input = resolve_node_export_input(&state, &node_id, q.date).await?;
+    let safe_name = sanitize_csv_name(Some(report_input.node_name.as_str()), &report_input.node_id);
+    let date_ddmmyyyy = format_csv_date(&report_input.target_date);
+    let filename = format!("laporan_counting_{safe_name}_{date_ddmmyyyy}.xlsx");
+
+    let xlsx_bytes = tokio::task::spawn_blocking(move || build_node_daily_xlsx(&report_input))
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("xlsx task failed: {e}")))?
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("xlsx build failed: {e}")))?;
+
+    let mut resp = Response::new(Body::from(xlsx_bytes));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            .parse()
+            .expect("valid header"),
+    );
+    resp.headers_mut().insert(
+        CONTENT_DISPOSITION,
+        format!("attachment; filename=\"{filename}\"")
+            .parse()
+            .expect("valid header"),
+    );
+    Ok(resp)
+}
+
+async fn export_node_csv(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    Query(q): Query<DateQuery>,
+) -> Result<Response, ApiError> {
+    let report_input = resolve_node_export_input(&state, &node_id, q.date).await?;
+    let NodeReportInput {
+        node_id,
+        node_name,
+        target_date,
+        motor,
+        mobil,
+        truk,
+        slot_counts: slots,
+        session_starts: starts,
+        zone_order,
+        ..
+    } = report_input;
 
     let mut wtr = csv::WriterBuilder::new()
         .terminator(csv::Terminator::Any(b'\n'))
@@ -1131,7 +1218,7 @@ async fn export_node_csv(
     out.extend_from_slice("\u{feff}".as_bytes());
     out.extend_from_slice(&csv_bytes);
 
-    let safe_name = sanitize_csv_name(reg_node.and_then(|n| n.nama.as_deref()), &node_id);
+    let safe_name = sanitize_csv_name(Some(node_name.as_str()), &node_id);
     let date_ddmmyyyy = format_csv_date(&target_date);
     let filename = format!("laporan_counting_{safe_name}_{date_ddmmyyyy}.csv");
 

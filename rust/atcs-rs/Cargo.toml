@@ -24,6 +24,7 @@ csv = "1"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "tracing", "load-dynamic", "api-23", "cuda", "tensorrt", "directml", "ndarray", "half"] }
 half = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+rust_xlsxwriter = "0.106"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

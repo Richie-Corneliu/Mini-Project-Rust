@@ -136,6 +136,7 @@ const el = {
 
   btnDatePicker: document.getElementById("btn-date-picker"),
   datePickerLabel: document.getElementById("date-picker-label"),
+  btnExportXlsx: document.getElementById("btn-export-xlsx"),
   btnExportCsv: document.getElementById("btn-export-csv"),
   btnExportMonthlyCsv: document.getElementById("btn-export-monthly-csv"),
   calPopover: document.getElementById("cal-popover"),
@@ -1276,6 +1277,18 @@ function renderSpotlightResults() {
   const actions = [
     { title: "Kembali ke Peta Utama", meta: "Navigasi · M", run: () => backToMap() },
     { title: "Buka CCTV Operations Wall (2×2)", meta: "Navigasi · W", run: () => openWall() },
+    ...(selectedId
+      ? [
+          {
+            title: "Export Laporan Excel Simpang Ini (.xlsx)",
+            meta: "Laporan Presentasi",
+            run: () => {
+              const q = selectedDate ? `?date=${encodeURIComponent(selectedDate)}` : "";
+              window.location.href = `${API_BASE}/export-xlsx/${encodeURIComponent(selectedId)}${q}`;
+            },
+          },
+        ]
+      : []),
     {
       title: "Export Rekap Semua Simpang (CSV)",
       meta: "Laporan MKJI",
@@ -2019,6 +2032,11 @@ function bindEvents() {
   });
   el.calTodayBtn?.addEventListener("click", () => selectHistoryDate(null));
 
+  el.btnExportXlsx?.addEventListener("click", () => {
+    if (!selectedId) return;
+    const q = selectedDate ? `?date=${encodeURIComponent(selectedDate)}` : "";
+    window.location.href = `${API_BASE}/export-xlsx/${encodeURIComponent(selectedId)}${q}`;
+  });
   el.btnExportCsv?.addEventListener("click", () => {
     if (!selectedId) return;
     const q = selectedDate ? `?date=${encodeURIComponent(selectedDate)}` : "";

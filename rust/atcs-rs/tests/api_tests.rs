@@ -805,3 +805,149 @@ async fn test_toggle_node_inactive_and_active_preserves_counts() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn test_export_node_xlsx() {
+    fn zip_entry_names(bytes: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut i = 0usize;
+        while i + 30 <= bytes.len() {
+            if &bytes[i..i + 4] == b"PK\x03\x04" {
+                let comp_size = u32::from_le_bytes([
+                    bytes[i + 18],
+                    bytes[i + 19],
+                    bytes[i + 20],
+                    bytes[i + 21],
+                ]) as usize;
+                let fname_len = u16::from_le_bytes([bytes[i + 26], bytes[i + 27]]) as usize;
+                let extra_len = u16::from_le_bytes([bytes[i + 28], bytes[i + 29]]) as usize;
+                let fname_start = i + 30;
+                let fname_end = fname_start + fname_len;
+                if fname_end <= bytes.len() {
+                    if let Ok(name) = std::str::from_utf8(&bytes[fname_start..fname_end]) {
+                        names.push(name.to_string());
+                    }
+                    let next = fname_end + extra_len + comp_size;
+                    if next > i {
+                        i = next;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+        names
+    }
+
+    let root = setup_temp_project("export_xlsx");
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    state.seed_from_daily_stats().await;
+    {
+        let mut map = state.inner.nodes_state.write().await;
+        let st = map.entry("node_01".to_string()).or_default();
+        st.motor = 120;
+        st.mobil = 45;
+        st.truk = 8;
+        let mut b = atcs_rs::stats::BucketCounts {
+            motor: 120,
+            mobil: 45,
+            truk: 8,
+            total: 173,
+            by_direction: std::collections::HashMap::new(),
+        };
+        b.by_direction.insert(
+            "zone".to_string(),
+            atcs_rs::stats::ClassCounts {
+                motor: 120,
+                mobil: 45,
+                truk: 8,
+            },
+        );
+        st.slot_counts.insert("10:00".to_string(), b);
+    }
+    let app = api::router(state);
+
+    // 1. Primary endpoint
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/export-xlsx/node_01")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(
+        ct,
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    let cd = resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(cd.contains("laporan_counting_Simpang_Omnia_") && cd.contains(".xlsx"));
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(bytes.starts_with(b"PK\x03\x04"));
+    let entries = zip_entry_names(&bytes);
+    for required in [
+        "xl/worksheets/sheet1.xml",
+        "xl/worksheets/sheet2.xml",
+        "xl/worksheets/sheet3.xml",
+        "xl/charts/chart1.xml",
+        "xl/charts/chart2.xml",
+        "xl/charts/chart3.xml",
+    ] {
+        assert!(
+            entries.iter().any(|e| e == required),
+            "missing zip entry {required} in {entries:?}"
+        );
+    }
+
+    // 2. Alias route with explicit date
+    let resp_alias = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/nodes/node_01/export-xlsx?date=2026-12-17")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_alias.status(), StatusCode::OK);
+
+    // 3. Invalid date -> 400
+    let resp_bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/export-xlsx/node_01?date=not-a-date")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Unknown node -> 404
+    let resp_missing = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/export-xlsx/unknown_99")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_missing.status(), StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
