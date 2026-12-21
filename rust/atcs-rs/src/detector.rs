@@ -854,12 +854,40 @@ pub fn postprocess_raw(
     scale_near_override: Option<f64>,
     truck_min_height_ratio_override: Option<f64>,
 ) -> Vec<Detection> {
+    postprocess_raw_with_car_min(
+        cfg,
+        raw_f32,
+        shape,
+        orig_w,
+        orig_h,
+        zones,
+        truck_min_area_override,
+        None,
+        scale_far_override,
+        scale_near_override,
+        truck_min_height_ratio_override,
+    )
+}
+
+pub fn postprocess_raw_with_car_min(
+    cfg: &DetectorConfig,
+    raw_f32: &[f32],
+    shape: &[usize],
+    orig_w: u32,
+    orig_h: u32,
+    zones: &[CanonicalZone],
+    truck_min_area_override: Option<f64>,
+    car_min_area_override: Option<f64>,
+    scale_far_override: Option<f64>,
+    scale_near_override: Option<f64>,
+    truck_min_height_ratio_override: Option<f64>,
+) -> Vec<Detection> {
     let mut dets = decode_predictions(cfg, raw_f32, shape, orig_w as f32, orig_h as f32);
     dets = suppress_duplicates_and_nested(dets, cfg.duplicate_iou);
     dets = apply_size_heuristics(
         dets,
         truck_min_area_override.unwrap_or(cfg.truck_min_area),
-        cfg.car_min_area,
+        car_min_area_override.unwrap_or(cfg.car_min_area),
         truck_min_height_ratio_override.unwrap_or(cfg.truck_min_height_ratio),
         Some(orig_h),
         zones,

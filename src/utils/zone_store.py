@@ -29,7 +29,10 @@ DEFAULT_NODE_SCALE_NEAR = 1.85
 
 ZONE_COLOR_PALETTE = ("#22c55e", "#38bdf8", "#eab308", "#f97316")
 LEGACY_DEFAULT_COLOR = "#eab308"
-VALID_DIRECTIONS = frozenset({"all", "up", "down", "left", "right"})
+VALID_DIRECTIONS = frozenset({
+    "all", "up", "down", "left", "right",
+    "up-left", "up-right", "down-left", "down-right",
+})
 _HEX_COLOR_RE = re.compile(r"^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})$")
 
 
@@ -326,6 +329,8 @@ def create_node_entry(payload: dict, path=None) -> dict:
                 else DEFAULT_NODE_SCALE_NEAR
             ),
         }
+        if payload.get("car_min_area") is not None:
+            entry["car_min_area"] = float(payload["car_min_area"])
         if payload.get("truck_min_height_ratio") is not None:
             ratio = float(payload["truck_min_height_ratio"])
             if ratio < 0.0:
@@ -395,7 +400,7 @@ def update_node_entry(
                         target["source"] = new_src
                         source_changed = True
 
-        for num_key in ("truck_min_area", "scale_far", "scale_near"):
+        for num_key in ("truck_min_area", "car_min_area", "scale_far", "scale_near"):
             if num_key in updates and updates[num_key] is not None:
                 target[num_key] = float(updates[num_key])
         if "truck_min_height_ratio" in updates:

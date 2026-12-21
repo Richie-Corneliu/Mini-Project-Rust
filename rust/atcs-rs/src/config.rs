@@ -363,6 +363,8 @@ pub struct RawNode {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truck_min_area: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub car_min_area: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scale_far: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale_near: Option<f64>,
@@ -392,6 +394,7 @@ pub struct PublicNodeConfig {
     pub lng: Option<f64>,
     pub source: String,
     pub truck_min_area: Option<f64>,
+    pub car_min_area: Option<f64>,
     pub scale_far: Option<f64>,
     pub scale_near: Option<f64>,
     pub truck_min_height_ratio: Option<f64>,
@@ -418,6 +421,7 @@ impl RawNode {
             lng: self.lng,
             source,
             truck_min_area: self.truck_min_area,
+            car_min_area: self.car_min_area,
             scale_far: self.scale_far,
             scale_near: self.scale_near,
             truck_min_height_ratio: self.truck_min_height_ratio,
@@ -507,9 +511,48 @@ pub fn redact_url(url: &str) -> String {
 }
 
 pub fn expand_source(src: &str) -> String {
-    let user = std::env::var("CCTV_USER").unwrap_or_else(|_| "{user}".to_string());
-    let pass = std::env::var("CCTV_PASS").unwrap_or_else(|_| "{pass}".to_string());
-    src.replace("{user}", &user).replace("{pass}", &pass)
+    let mut out = String::with_capacity(src.len() + 16);
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{'
+            && let Some(rel_end) = src[i + 1..].find('}')
+        {
+            let end = i + 1 + rel_end;
+            let token = &src[i + 1..end];
+            let env_key = if token == "user" {
+                Some("CCTV_USER".to_string())
+            } else if token == "pass" {
+                Some("CCTV_PASS".to_string())
+            } else if let Some(suf) = token.strip_prefix("user_") {
+                if !suf.is_empty() && suf.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    Some(format!("CCTV_USER_{}", suf.to_ascii_uppercase()))
+                } else {
+                    None
+                }
+            } else if let Some(suf) = token.strip_prefix("pass_") {
+                if !suf.is_empty() && suf.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    Some(format!("CCTV_PASS_{}", suf.to_ascii_uppercase()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(k) = env_key
+                && let Ok(val) = std::env::var(&k)
+                && !val.is_empty()
+            {
+                out.push_str(&val);
+                i = end + 1;
+                continue;
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn is_valid_hex_color(s: &str) -> bool {
@@ -520,7 +563,11 @@ fn is_valid_hex_color(s: &str) -> bool {
 }
 
 fn is_valid_direction(d: &str) -> bool {
-    matches!(d, "all" | "up" | "down" | "left" | "right")
+    matches!(
+        d,
+        "all" | "up" | "down" | "left" | "right"
+            | "up-left" | "up-right" | "down-left" | "down-right"
+    )
 }
 
 fn is_point_pair(v: &Value) -> bool {
@@ -963,6 +1010,7 @@ pub fn create_node_entry(
         lng: Some(lng),
         source: Some(source),
         truck_min_area: opt_pos_float(obj.get("truck_min_area"), Some(DEFAULT_NODE_TRUCK_MIN_AREA)),
+        car_min_area: opt_pos_float(obj.get("car_min_area"), None),
         scale_far: opt_pos_float(obj.get("scale_far"), Some(DEFAULT_NODE_SCALE_FAR)),
         scale_near: opt_pos_float(obj.get("scale_near"), Some(DEFAULT_NODE_SCALE_NEAR)),
         truck_min_height_ratio: opt_pos_float(obj.get("truck_min_height_ratio"), None),
@@ -1068,6 +1116,9 @@ pub fn update_node_entry(
 
     if obj.contains_key("truck_min_area") {
         node.truck_min_area = opt_pos_float(obj.get("truck_min_area"), node.truck_min_area);
+    }
+    if obj.contains_key("car_min_area") {
+        node.car_min_area = opt_pos_float(obj.get("car_min_area"), None);
     }
     if obj.contains_key("scale_far") {
         node.scale_far = opt_pos_float(obj.get("scale_far"), node.scale_far);
@@ -1226,5 +1277,44 @@ ui:
         assert_eq!(s.counter.stop_frames, 12);
         assert!(s.counter.allow_overtake_cross_zone);
         assert!(s.ui.show_diagnostics);
+    }
+
+    #[test]
+    fn test_expand_source_multi_profile() {
+        let _ = std::fs::remove_file(std::env::temp_dir().join("noop_unused"));
+        unsafe {
+            std::env::set_var("CCTV_USER", "u_def");
+            std::env::set_var("CCTV_PASS", "p_def");
+            std::env::set_var("CCTV_USER_PEKUNCEN_TEST", "u_pek");
+            std::env::set_var("CCTV_PASS_PEKUNCEN_TEST", "p_pek");
+            std::env::remove_var("CCTV_USER_MISSING_TEST");
+        }
+        assert_eq!(
+            expand_source("rtsp://{user}:{pass}@10.0.0.1/s"),
+            "rtsp://u_def:p_def@10.0.0.1/s"
+        );
+        assert_eq!(
+            expand_source("rtsp://{user_pekuncen_test}:{pass_pekuncen_test}@192.100.24.251:8554/ch101"),
+            "rtsp://u_pek:p_pek@192.100.24.251:8554/ch101"
+        );
+        assert_eq!(
+            expand_source("rtsp://{user_missing_test}:{pass_missing_test}@host/s"),
+            "rtsp://{user_missing_test}:{pass_missing_test}@host/s"
+        );
+        unsafe {
+            std::env::remove_var("CCTV_USER_PEKUNCEN_TEST");
+            std::env::remove_var("CCTV_PASS_PEKUNCEN_TEST");
+        }
+    }
+
+    #[test]
+    fn test_normalize_zones_diagonal_directions() {
+        let multi = serde_json::json!([
+            {"name": "Arah Bumiayu", "direction": "up-right", "points": [[0,0],[10,0],[10,10]]},
+            {"name": "Arah Ajibarang", "direction": "down-left", "points": [[1,1],[20,1],[20,20]]}
+        ]);
+        let res = normalize_zones(Some(&multi), false, false).unwrap();
+        assert_eq!(res[0].direction, "up-right");
+        assert_eq!(res[1].direction, "down-left");
     }
 }

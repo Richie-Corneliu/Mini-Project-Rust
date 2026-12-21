@@ -299,6 +299,10 @@ fn draw_zone_direction_arrow(
         "down" => (0, 1),
         "left" => (-1, 0),
         "right" => (1, 0),
+        "up-right" => (1, -1),
+        "up-left" => (-1, -1),
+        "down-right" => (1, 1),
+        "down-left" => (-1, 1),
         _ => return,
     };
     let len = 16;
@@ -310,8 +314,10 @@ fn draw_zone_direction_arrow(
     draw_line_thick(rgb, w, h, x1, y1, x2, y2, color, 1);
     let (lx, ly, rx, ry) = if dx == 0 {
         (x2 - 5, y2 - dy * 5, x2 + 5, y2 - dy * 5)
-    } else {
+    } else if dy == 0 {
         (x2 - dx * 5, y2 - 5, x2 - dx * 5, y2 + 5)
+    } else {
+        (x2 - dx * 5, y2, x2, y2 - dy * 5)
     };
     draw_line_thick(rgb, w, h, x2, y2, lx, ly, color, 1);
     draw_line_thick(rgb, w, h, x2, y2, rx, ry, color, 1);

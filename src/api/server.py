@@ -156,8 +156,11 @@ def get_node_frame_size(node_id: str):
         return _node_frame_sizes.get(node_id)
 
 
+_SOURCE_PLACEHOLDER_RE = re.compile(r"\{(user|pass)(?:_([A-Za-z0-9_]+))?\}")
+
+
 def _expand_source(source):
-    """Fill {user}/{pass} placeholders in a stream URL from the environment.
+    """Fill {user}/{pass} and {user_<profile>}/{pass_<profile>} placeholders from env.
 
     nodes.yaml carries rtsp://{user}:{pass}@host/... so no credential is ever
     committed. A URL without placeholders (HLS, USB index) passes through
@@ -167,8 +170,14 @@ def _expand_source(source):
     """
     if not isinstance(source, str):
         return source
-    return (source.replace("{user}", os.getenv("CCTV_USER", "{user}"))
-                  .replace("{pass}", os.getenv("CCTV_PASS", "{pass}")))
+
+    def _repl(match: re.Match) -> str:
+        kind, suffix = match.group(1), match.group(2)
+        env_key = f"CCTV_{kind.upper()}_{suffix.upper()}" if suffix else f"CCTV_{kind.upper()}"
+        val = os.getenv(env_key)
+        return val if val else match.group(0)
+
+    return _SOURCE_PLACEHOLDER_RE.sub(_repl, source)
 
 
 def load_node_registry(path=None):

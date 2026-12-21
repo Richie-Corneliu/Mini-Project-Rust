@@ -12,7 +12,7 @@ use crate::config::{
     CanonicalZone, DetectorConfig, RawNode, Settings, expand_source, load_nodes, normalize_zones,
     save_zones_entry,
 };
-use crate::detector::{PreparedInput, RtdetrDetector, postprocess_raw, prepare_input_into};
+use crate::detector::{PreparedInput, RtdetrDetector, postprocess_raw_with_car_min, prepare_input_into};
 use crate::renderer::{RenderExtras, render_and_encode_jpeg_with_extras};
 use crate::state::{AppState, StopSignal, WorkerControlEvent};
 use crate::stats::{
@@ -839,6 +839,7 @@ async fn run_node_worker(
         let w = pkt.width;
         let h = pkt.height;
         let tma = node.truck_min_area;
+        let cma = node.car_min_area;
         let sf = node.scale_far;
         let sn = node.scale_near;
         let tmhr = node.truck_min_height_ratio;
@@ -847,7 +848,7 @@ async fn run_node_worker(
             let buf = coord_clone.take_buf();
             let prep = prepare_input_into(&rgb_for_infer, w, h, imgsz, &in_name, input_is_f16, buf).ok()?;
             let (raw_f32, shape) = coord_clone.infer_blocking(prep).ok()?;
-            Some(postprocess_raw(
+            Some(postprocess_raw_with_car_min(
                 &det_cfg_clone,
                 &raw_f32,
                 &shape,
@@ -855,6 +856,7 @@ async fn run_node_worker(
                 h,
                 &zones_clone,
                 tma,
+                cma,
                 sf,
                 sn,
                 tmhr,

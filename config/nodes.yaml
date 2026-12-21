@@ -65,6 +65,7 @@ nodes:
   scale_far: 0.6
   scale_near: 1.65
   truck_min_height_ratio: 0.06
+  enabled: false
   zones:
   - color: '#eab308'
     direction: all
@@ -92,6 +93,7 @@ nodes:
   scale_far: 0.72
   scale_near: 1.45
   truck_min_height_ratio: 0.06
+  enabled: false
   zones:
   - color: '#eab308'
     direction: all
@@ -121,6 +123,7 @@ nodes:
   scale_far: 0.72
   scale_near: 1.45
   truck_min_height_ratio: 0.06
+  enabled: false
   zones:
   - color: '#38bdf8'
     direction: up
@@ -152,3 +155,116 @@ nodes:
       - 247
     - - 1160
       - 718
+- id: node_06
+  nama: Pekuncen Counting
+  lat: -7.363861
+  lng: 109.074229
+  source: rtsp://{user_pekuncen}:{pass_pekuncen}@192.100.24.251:8554/streaming/channels/101/
+  truck_min_area: 82000.0
+  car_min_area: 18000.0
+  scale_far: 0.35
+  scale_near: 2.35
+  truck_min_height_ratio: 0.14
+  motion_mode: stop_and_go
+  zones:
+  - color: '#eab308'
+    direction: up-right
+    id: zone_1
+    name: Arah Bumiayu
+    polygon:
+    - - 5
+      - 714
+    - - 9
+      - 461
+    - - 285
+      - 351
+    - - 664
+      - 238
+    - - 866
+      - 318
+    - - 272
+      - 714
+  - color: '#38bdf8'
+    direction: down-left
+    id: zone_2
+    name: Arah Ajibarang
+    polygon:
+    - - 290
+      - 714
+    - - 876
+      - 322
+    - - 972
+      - 322
+    - - 1119
+      - 388
+    - - 944
+      - 720
+- id: node_07
+  nama: pekuncen sub
+  lat: -7.364755
+  lng: 109.073907
+  source: rtsp://{user_pekuncen}:{pass_pekuncen}@192.100.24.251:8554/streaming/channels/102/
+  truck_min_area: 36000.0
+  car_min_area: 8000.0
+  scale_far: 0.35
+  scale_near: 2.35
+  truck_min_height_ratio: 0.14
+  motion_mode: stop_and_go
+  enabled: false
+  zones:
+  - color: '#eab308'
+    direction: up-right
+    id: zone_1
+    name: Arah Bumiayu
+    points:
+    - - 3
+      - 571
+    - - 3
+      - 466
+    - - 195
+      - 347
+    - - 392
+      - 238
+    - - 476
+      - 254
+    - - 150
+      - 571
+    polygon:
+    - - 3
+      - 571
+    - - 3
+      - 466
+    - - 195
+      - 347
+    - - 392
+      - 238
+    - - 476
+      - 254
+    - - 150
+      - 571
+  - color: '#f97316'
+    direction: down-left
+    id: zone_2
+    name: Arah Ajibarang
+    points:
+    - - 160
+      - 571
+    - - 482
+      - 258
+    - - 535
+      - 258
+    - - 574
+      - 306
+    - - 474
+      - 573
+    polygon:
+    - - 160
+      - 571
+    - - 482
+      - 258
+    - - 535
+      - 258
+    - - 574
+      - 306
+    - - 474
+      - 573

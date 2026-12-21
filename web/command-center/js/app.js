@@ -692,6 +692,10 @@ const DIR_SHORT_LABELS = {
   up: "Atas",
   left: "Kiri",
   right: "Kanan",
+  "up-right": "Kanan-Atas",
+  "up-left": "Kiri-Atas",
+  "down-left": "Kiri-Bawah",
+  "down-right": "Kanan-Bawah",
 };
 
 const zoneDraw = {

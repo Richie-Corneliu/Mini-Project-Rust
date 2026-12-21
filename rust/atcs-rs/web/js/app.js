@@ -1123,6 +1123,10 @@ function drawDirectionArrow(ctx, pts, dir, color) {
     down: [0, 1],
     left: [-1, 0],
     right: [1, 0],
+    "up-right": [0.7071, -0.7071],
+    "up-left": [-0.7071, -0.7071],
+    "down-left": [-0.7071, 0.7071],
+    "down-right": [0.7071, 0.7071],
   };
   const v = vecMap[dir];
   if (!v) return;

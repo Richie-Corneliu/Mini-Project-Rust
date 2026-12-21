@@ -113,7 +113,7 @@ def _parse_zone_entry(
         zid = str(z.get("id") or default_id).strip() or default_id
         zname = str(z.get("name") or default_name).strip() or default_name
         zdir = str(z.get("direction") or "all").strip().lower() or "all"
-        if zdir not in ("all", "up", "down", "left", "right"):
+        if zdir not in ("all", "up", "down", "left", "right", "up-left", "up-right", "down-left", "down-right"):
             raise ValueError(f"unknown zone direction: {zdir!r}")
         zcolor = str(z.get("color") or default_color).strip() or default_color
     elif isinstance(z, sv.PolygonZone):
@@ -128,7 +128,7 @@ def _parse_zone_entry(
         zid = str(getattr(z, "zone_id", None) or default_id).strip() or default_id
         zname = str(getattr(z, "zone_name", None) or getattr(z, "name", None) or default_name).strip() or default_name
         zdir = str(getattr(z, "direction", None) or "all").strip().lower() or "all"
-        if zdir not in ("all", "up", "down", "left", "right"):
+        if zdir not in ("all", "up", "down", "left", "right", "up-left", "up-right", "down-left", "down-right"):
             raise ValueError(f"unknown zone direction: {zdir!r}")
         zcolor = str(getattr(z, "color", None) or default_color).strip() or default_color
     else:
