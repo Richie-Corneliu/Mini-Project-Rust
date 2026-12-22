@@ -8,7 +8,13 @@ import numpy as np
 import pytest
 import supervision as sv
 
-from src.core.detector import Detector, resolve_half
+from src.core.detector import (
+    Detector,
+    SceneLightingState,
+    filter_night_glare,
+    perspective_linear_scale_for_y,
+    resolve_half,
+)
 from src.core.zone_counter import ZoneCounter
 from src.ui.renderer import Renderer, resolve_diagnostics
 
@@ -287,11 +293,17 @@ def test_perspective_scale_center_anchored_interpolation(monkeypatch):
     det, _ = _detector(monkeypatch, cuda=False, device="cpu", model_size="rtdetr-l",
                        y_ref_far=100.0, y_ref_near=500.0, scale_far=0.65, scale_near=1.25)
     assert det.y_ref_mid == pytest.approx(300.0)
-    assert det._compute_perspective_scale(50.0) == pytest.approx(0.65)
+    lin_far = 0.65 ** 0.5
+    lin_near = 1.25 ** 0.5
+    lin_50 = max(0.55 * lin_far, lin_far + ((50.0 - 100.0) / 200.0) * (1.0 - lin_far))
+    lin_200 = 0.5 * (lin_far + 1.0)
+    lin_400 = 0.5 * (1.0 + lin_near)
+    assert perspective_linear_scale_for_y(200.0, 100.0, 300.0, 500.0, 0.65, 1.25) == pytest.approx(lin_200)
+    assert det._compute_perspective_scale(50.0) == pytest.approx(lin_50 * lin_50)
     assert det._compute_perspective_scale(100.0) == pytest.approx(0.65)
-    assert det._compute_perspective_scale(200.0) == pytest.approx(0.825)
+    assert det._compute_perspective_scale(200.0) == pytest.approx(lin_200 * lin_200)
     assert det._compute_perspective_scale(300.0) == pytest.approx(1.0)
-    assert det._compute_perspective_scale(400.0) == pytest.approx(1.125)
+    assert det._compute_perspective_scale(400.0) == pytest.approx(lin_400 * lin_400)
     assert det._compute_perspective_scale(500.0) == pytest.approx(1.25)
     assert det._compute_perspective_scale(700.0) == pytest.approx(1.25)
 
@@ -336,7 +348,7 @@ def test_perspective_area_refinement_far_vs_near(monkeypatch):
     #   truck_min_area=10500 * 1.25 = 13125 -> demoted to car (2) with scaling, stays truck (7) without
     boxes = _StubBoxes(
         xyxy=[[100.0, 50.0, 144.0, 100.0], [200.0, 400.0, 320.0, 500.0]],
-        conf=[0.9, 0.9],
+        conf=[0.5, 0.9],
         cls_id=[2, 7],
     )
 
@@ -495,3 +507,81 @@ def test_hot_reloader_updates_detector_and_counter(tmp_path, monkeypatch):
     assert zc.truck_confirm_frames == 4
     assert zc.truck_min_height_ratio == pytest.approx(0.050)
     assert zc.min_track_frames == 4
+
+
+def test_night_luma_hysteresis():
+    state = SceneLightingState(mode="auto", luma_enter=65.0, luma_exit=85.0, ema_alpha=0.5)
+    dark = np.full((64, 64, 3), 40, dtype=np.uint8)
+    mid = np.full((64, 64, 3), 75, dtype=np.uint8)
+    bright = np.full((64, 64, 3), 120, dtype=np.uint8)
+
+    assert state.update(dark) is True       # ema = 40.0 <= 65 -> enters night
+    assert state.update(mid) is True        # ema = 57.5 -> stays night
+    assert state.update(bright) is False    # ema = 88.75 >= 85 -> exits night
+
+    state2 = SceneLightingState(mode="auto", luma_enter=65.0, luma_exit=85.0, ema_alpha=1.0)
+    assert state2.update(bright) is False
+    assert state2.update(mid) is False
+    assert state2.update(dark) is True
+    assert state2.update(mid) is True
+    assert state2.update(bright) is False
+
+    # Explicit on/off modes override luminance.
+    state2.configure(mode="on")
+    assert state2.update(bright) is True
+    state2.configure(mode="off")
+    assert state2.update(dark) is False
+
+
+def test_filter_night_glare_bloom_dropped_textured_vehicle_kept():
+    frame = np.full((240, 320, 3), 15, dtype=np.uint8)
+    # Synthetic headlight bloom blob (white saturated core on dark background).
+    frame[35:75, 35:75] = (255, 255, 255)
+    # Dark textured vehicle with edges/mid-tones (must be kept).
+    frame[100:160, 100:180] = (45, 48, 52)
+    frame[110:128, 112:168] = (95, 100, 105)
+    frame[135:155, 115:165] = (25, 25, 30)
+    # Pitch-black car with two small headlight dots and crisp edges (must be kept).
+    frame[175:215, 20:90] = (18, 18, 22)
+    frame[188:194, 28:34] = (250, 250, 250)
+    frame[188:194, 76:82] = (250, 250, 250)
+    # Confident approaching vehicle (car) + bright road reflection ahead along down vector.
+    frame[50:110, 220:280] = (80, 82, 85)
+    frame[120:145, 232:268] = (175, 175, 175)
+    # Twin-headlight motor split overlapping confident car box.
+    frame[55:80, 225:250] = (220, 220, 220)
+
+    dets = _dets(
+        [
+            [30, 30, 80, 80],     # bloom -> dropped (Rule 1)
+            [100, 100, 180, 160], # textured dark vehicle -> kept
+            [20, 175, 90, 215],   # dark car with two small headlights -> kept
+            [220, 50, 280, 110],  # confident car -> kept
+            [232, 120, 268, 145], # road reflection ahead along down -> dropped (Rule 2)
+            [225, 55, 250, 80],   # twin-headlight motor split inside car -> dropped (Rule 3)
+        ],
+        [2, 2, 2, 2, 2, 3],
+        conf=[0.30, 0.32, 0.32, 0.85, 0.35, 0.35],
+    )
+    zones = [
+        {"name": "down_lane", "direction": "down", "polygon": [[200, 0], [320, 0], [320, 240], [200, 240]]},
+        {"name": "up_lane", "direction": "up", "polygon": [[0, 0], [190, 0], [190, 240], [0, 240]]},
+    ]
+    kept, dropped = filter_night_glare(dets, frame, zones=zones)
+    assert dropped == 3
+    assert len(kept) == 3
+    assert np.allclose(kept.xyxy, [[100, 100, 180, 160], [20, 175, 90, 215], [220, 50, 280, 110]])
+
+    # A dim bright-painted vehicle behind the confident car (above y=50) in down_lane
+    # must NOT be dropped by the opposite up_lane vector.
+    frame[10:35, 232:268] = (175, 175, 175)
+    dets_opp = _dets(
+        [
+            [220, 50, 280, 110], # confident car inside down_lane
+            [232, 10, 268, 35],  # behind confident car (above it)
+        ],
+        [2, 2],
+        conf=[0.85, 0.35],
+    )
+    kept_opp, dropped_opp = filter_night_glare(dets_opp, frame, zones=zones)
+    assert dropped_opp == 0 and len(kept_opp) == 2

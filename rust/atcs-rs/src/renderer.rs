@@ -260,6 +260,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
         '%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
         '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
         _ => [0x00; 7],
     }
 }
@@ -283,6 +284,11 @@ pub struct RenderExtras {
     pub trails: HashMap<i64, Vec<[i32; 2]>>,
     pub show_diagnostics: bool,
     pub show_zone_labels: bool,
+    pub is_night: bool,
+    pub scene_luma: f32,
+    pub glare_dropped: u64,
+    pub reattributed_count: u64,
+    pub overtake_count: u64,
 }
 
 fn draw_zone_direction_arrow(
@@ -566,14 +572,26 @@ pub fn render_and_encode_jpeg_with_extras(
 
     // 5. Optional top-right Diagnostics HUD
     if extras.show_diagnostics && w >= 520 {
-        let diag_w = 190;
+        let diag_w = 228;
+        let diag_h = 54;
         let dx1 = (w as i32 - diag_w - 10).max(10);
-        fill_rect_alpha(&mut buf, w, h, dx1, 10, dx1 + diag_w, 46, [15, 23, 42], 0.80);
-        draw_rect_outline(&mut buf, w, h, dx1, 10, dx1 + diag_w, 46, [56, 189, 248], 1);
-        let d1 = "DIAGNOSTICS HUD ON";
-        let d2 = format!("TRK {} | {}X{}", confirmed_count, w, h);
-        draw_text(&mut buf, w, h, dx1 + 8, 17, d1, [56, 189, 248], 1);
-        draw_text(&mut buf, w, h, dx1 + 8, 31, &d2, [226, 232, 240], 1);
+        fill_rect_alpha(&mut buf, w, h, dx1, 10, dx1 + diag_w, 10 + diag_h, [11, 17, 26], 0.86);
+        draw_rect_outline(&mut buf, w, h, dx1, 10, dx1 + diag_w, 10 + diag_h, [56, 189, 248], 1);
+        let mode_lbl = if extras.is_night { "NIGHT" } else { "DAY" };
+        let d1 = format!(
+            "{} L={} | TRK {} | {}X{}",
+            mode_lbl,
+            extras.scene_luma.round() as i32,
+            confirmed_count,
+            w,
+            h
+        );
+        let d2 = format!(
+            "GLR {} | REA {} | OVT {}",
+            extras.glare_dropped, extras.reattributed_count, extras.overtake_count
+        );
+        draw_text(&mut buf, w, h, dx1 + 8, 19, &d1, [56, 189, 248], 1);
+        draw_text(&mut buf, w, h, dx1 + 8, 37, &d2, [241, 245, 249], 1);
     }
 
     let mut jpg = Vec::with_capacity(64 * 1024);
@@ -709,6 +727,11 @@ mod tests {
             trails,
             show_diagnostics: true,
             show_zone_labels: true,
+            is_night: true,
+            scene_luma: 48.0,
+            glare_dropped: 3,
+            reattributed_count: 2,
+            overtake_count: 1,
         };
         let jpg_diag = render_and_encode_jpeg_with_extras(
             &rgb, w, h, "Simpang Uji", &[], &tracked, &labels, &counts, 22.0, 15, &extras,

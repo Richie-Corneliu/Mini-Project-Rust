@@ -10,6 +10,7 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::value::{TensorElementType, TensorRef, ValueType};
 
 use crate::config::{CanonicalZone, DetectorConfig};
+use crate::zone_counter::{ZoneEntry, point_in_polygon};
 
 pub const CAR_CLS: i64 = 2;
 pub const MOTOR_CLS: i64 = 3;
@@ -28,6 +29,7 @@ pub struct Detection {
     pub xyxy: [f32; 4],
     pub confidence: f32,
     pub class_id: i64,
+    pub raw_class_id: i64,
     pub reclassified: bool,
     pub demoted_car: bool,
     pub perspective_truck: bool,
@@ -41,6 +43,7 @@ impl Detection {
             xyxy,
             confidence,
             class_id,
+            raw_class_id: class_id,
             reclassified: false,
             demoted_car: false,
             perspective_truck: false,
@@ -73,7 +76,7 @@ pub fn is_truck_cls(cls: i64) -> bool {
     cls == BUS_CLS || cls == TRUCK_CLS
 }
 
-pub fn perspective_scale_for_y(
+pub fn perspective_linear_scale_for_y(
     y: f64,
     far: Option<f64>,
     mid: Option<f64>,
@@ -90,13 +93,41 @@ pub fn perspective_scale_for_y(
     }
     let mid_raw = mid.unwrap_or(0.5 * (far + near));
     let y_mid = mid_raw.clamp(far + 1.0, near - 1.0);
-    if y <= y_mid {
-        let t = ((y - far) / (y_mid - far)).clamp(0.0, 1.0);
-        scale_far + t * (1.0 - scale_far)
+    let lin_far = scale_far.max(0.04).sqrt();
+    let lin_near = scale_near.max(0.04).sqrt();
+    if y < far {
+        // Soft extrapolation above horizon edge avoids over-shrinking far vehicles.
+        (lin_far + ((y - far) / (y_mid - far)) * (1.0 - lin_far)).max(0.55 * lin_far)
+    } else if y <= y_mid {
+        let t = (y - far) / (y_mid - far);
+        lin_far + t * (1.0 - lin_far)
+    } else if y <= near {
+        let t = (y - y_mid) / (near - y_mid);
+        1.0 + t * (lin_near - 1.0)
     } else {
-        let t = ((y - y_mid) / (near - y_mid)).clamp(0.0, 1.0);
-        1.0 + t * (scale_near - 1.0)
+        lin_near
     }
+}
+
+pub fn perspective_scale_for_y(
+    y: f64,
+    far: Option<f64>,
+    mid: Option<f64>,
+    near: Option<f64>,
+    scale_far: f64,
+    scale_near: f64,
+    perspective_scaling: bool,
+) -> f64 {
+    let lin = perspective_linear_scale_for_y(
+        y,
+        far,
+        mid,
+        near,
+        scale_far,
+        scale_near,
+        perspective_scaling,
+    );
+    lin * lin
 }
 
 pub fn extract_polygon_y_bounds(zones: &[CanonicalZone]) -> (Option<f64>, Option<f64>) {
@@ -187,8 +218,31 @@ pub fn suppress_duplicates_and_nested(dets: Vec<Detection>, duplicate_iou: f32) 
                 (dets[j].xyxy, dets[i].xyxy)
             };
             let ioa = box_ioa(smaller, larger);
-            if iou >= same_iou_thr || ioa >= 0.68 {
-                if (dets[i].confidence - dets[j].confidence).abs() <= 0.15 && area_j > area_i {
+            let mut motor_vertical_split = false;
+            if dets[i].class_id == MOTOR_CLS && ioa >= 0.25 {
+                let a_min = area_i.min(area_j);
+                let a_max = area_i.max(area_j).max(1.0);
+                if a_min <= 0.68 * a_max {
+                    let wi = (dets[i].xyxy[2] - dets[i].xyxy[0]).max(1.0);
+                    let wj = (dets[j].xyxy[2] - dets[j].xyxy[0]).max(1.0);
+                    let x_ov = (dets[i].xyxy[2].min(dets[j].xyxy[2])
+                        - dets[i].xyxy[0].max(dets[j].xyxy[0]))
+                    .max(0.0);
+                    let u_w = (dets[i].xyxy[2].max(dets[j].xyxy[2])
+                        - dets[i].xyxy[0].min(dets[j].xyxy[0]))
+                    .max(1.0);
+                    let u_h = (dets[i].xyxy[3].max(dets[j].xyxy[3])
+                        - dets[i].xyxy[1].min(dets[j].xyxy[1]))
+                    .max(1.0);
+                    if x_ov / wi.min(wj) >= 0.60 && u_h / u_w <= 2.4 {
+                        motor_vertical_split = true;
+                    }
+                }
+            }
+            if iou >= same_iou_thr || ioa >= 0.68 || motor_vertical_split {
+                if ((dets[i].confidence - dets[j].confidence).abs() <= 0.15 || motor_vertical_split)
+                    && area_j > area_i
+                {
                     keep[i] = false;
                     break;
                 } else {
@@ -263,6 +317,9 @@ pub fn suppress_duplicates_and_nested(dets: Vec<Detection>, duplicate_iou: f32) 
                 continue;
             }
             let ioa = box_ioa(m.xyxy, v.xyxy);
+            if !m.demoted_car && m.confidence >= 0.55 && ioa < 0.78 {
+                continue;
+            }
             let center_inside = cx >= v.xyxy[0] - 4.0
                 && cx <= v.xyxy[2] + 4.0
                 && cy >= v.xyxy[1] - 4.0
@@ -293,12 +350,17 @@ pub fn suppress_duplicates_and_nested(dets: Vec<Detection>, duplicate_iou: f32) 
                 continue;
             }
             let t = &dets[ti];
-            if c_area >= 0.65 * t.area() {
+            if c_area >= 0.45 * t.area() {
                 continue;
             }
+            let th = (t.xyxy[3] - t.xyxy[1]).max(0.0);
             let center_inside =
                 cx >= t.xyxy[0] && cx <= t.xyxy[2] && cy >= t.xyxy[1] && cy <= t.xyxy[3];
-            if box_ioa(c.xyxy, t.xyxy) >= 0.65 && center_inside {
+            // Hard-delete only lower/front cab sub-boxes inside large trucks/buses.
+            if box_ioa(c.xyxy, t.xyxy) >= 0.80
+                && center_inside
+                && c.xyxy[3] >= t.xyxy[1] + 0.35 * th
+            {
                 keep[ci] = false;
                 break;
             }
@@ -387,29 +449,41 @@ pub fn apply_size_heuristics(
 
     for det in &mut dets {
         let y2 = det.xyxy[3] as f64;
-        let scale = if persp_active {
-            perspective_scale_for_y(y2, far, mid, near, scale_far, scale_near, true)
+        let lin = if persp_active {
+            perspective_linear_scale_for_y(y2, far, mid, near, scale_far, scale_near, true)
         } else {
             1.0
         };
-        let eff_truck_area = truck_min_area * scale;
-        let eff_car_area = car_min_area * scale;
-        let eff_truck_h = base_truck_h * scale;
+        let area_scale = lin * lin;
+        let eff_truck_area = truck_min_area * area_scale;
+        let eff_car_area = car_min_area * area_scale;
+        let eff_truck_h = base_truck_h * lin;
 
         let w = (det.xyxy[2] - det.xyxy[0]).max(0.0) as f64;
         let h = (det.xyxy[3] - det.xyxy[1]).max(0.0) as f64;
         let area = w * h;
 
-        // 1. Car sweep first
-        if det.class_id == CAR_CLS && eff_car_area > 0.0 && area < eff_car_area {
+        // 1. Car sweep first (confidence-gated to protect clear far cars)
+        if det.class_id == CAR_CLS
+            && eff_car_area > 0.0
+            && area < eff_car_area
+            && (det.confidence < 0.72 || area < 0.45 * eff_car_area)
+        {
             det.class_id = MOTOR_CLS;
             det.demoted_car = true;
         }
-        // 2. Truck/bus sweep second
-        if is_truck_cls(det.class_id)
-            && ((eff_truck_area > 0.0 && area < eff_truck_area)
-                || (eff_truck_h > 0.0 && h < eff_truck_h))
-        {
+        // 2. Truck/bus sweep second (softer gate for BUS than TRUCK pickup sweep)
+        let demote_truck = if det.class_id == BUS_CLS {
+            ((eff_truck_area > 0.0 && area < 0.75 * eff_truck_area)
+                || (eff_truck_h > 0.0 && h < 0.85 * eff_truck_h))
+                && det.confidence < 0.70
+        } else if det.class_id == TRUCK_CLS {
+            (eff_truck_area > 0.0 && area < eff_truck_area)
+                || (eff_truck_h > 0.0 && h < eff_truck_h)
+        } else {
+            false
+        };
+        if demote_truck {
             det.class_id = CAR_CLS;
             det.reclassified = true;
         }
@@ -552,6 +626,338 @@ pub fn resize_rgb_bilinear_into(
             *b_dst = b0 * wy0_s + b1 * wy1_s;
         }
     }
+}
+
+pub fn build_night_tonemap_lut() -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let x = i as f32 / 255.0;
+        // Shadow lift with soft highlight roll-off to preserve dark vehicle edges.
+        let lifted = x.powf(0.72);
+        *slot = (lifted / (0.80 + 0.20 * lifted)).clamp(0.0, 1.0);
+    }
+    lut
+}
+
+pub fn resize_rgb_bilinear_into_with_lut(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    lut: Option<&[f32; 256]>,
+    out: &mut Vec<f32>,
+) {
+    let Some(lut) = lut else {
+        resize_rgb_bilinear_into(rgb, src_w, src_h, dst_w, dst_h, out);
+        return;
+    };
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let plane = dw * dh;
+    let total = 3 * plane;
+    if out.len() != total {
+        out.resize(total, 0.0f32);
+    }
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || rgb.len() < sw * sh * 3 {
+        out.fill(0.0);
+        return;
+    }
+
+    let (r_plane, rest) = out.split_at_mut(plane);
+    let (g_plane, b_plane) = rest.split_at_mut(plane);
+    let scale_x = sw as f32 / dw as f32;
+    let scale_y = sh as f32 / dh as f32;
+    let src_stride = sw * 3;
+
+    let x_lut: Vec<(usize, usize, f32, f32)> = (0..dw)
+        .map(|dx| {
+            let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = sx - x0 as f32;
+            (x0 * 3, x1 * 3, 1.0 - wx, wx)
+        })
+        .collect();
+
+    for dy in 0..dh {
+        let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = sy - y0 as f32;
+        let wy0 = 1.0 - wy;
+        let row0 = &rgb[y0 * src_stride..(y0 + 1) * src_stride];
+        let row1 = &rgb[y1 * src_stride..(y1 + 1) * src_stride];
+        let r_row = &mut r_plane[dy * dw..(dy + 1) * dw];
+        let g_row = &mut g_plane[dy * dw..(dy + 1) * dw];
+        let b_row = &mut b_plane[dy * dw..(dy + 1) * dw];
+
+        for ((&(i0, i1, wx0, wx), r_dst), (g_dst, b_dst)) in x_lut
+            .iter()
+            .zip(r_row.iter_mut())
+            .zip(g_row.iter_mut().zip(b_row.iter_mut()))
+        {
+            let r0 = lut[row0[i0] as usize] * wx0 + lut[row0[i1] as usize] * wx;
+            let g0 = lut[row0[i0 + 1] as usize] * wx0 + lut[row0[i1 + 1] as usize] * wx;
+            let b0 = lut[row0[i0 + 2] as usize] * wx0 + lut[row0[i1 + 2] as usize] * wx;
+            let r1 = lut[row1[i0] as usize] * wx0 + lut[row1[i1] as usize] * wx;
+            let g1 = lut[row1[i0 + 1] as usize] * wx0 + lut[row1[i1 + 1] as usize] * wx;
+            let b1 = lut[row1[i0 + 2] as usize] * wx0 + lut[row1[i1 + 2] as usize] * wx;
+            *r_dst = r0 * wy0 + r1 * wy;
+            *g_dst = g0 * wy0 + g1 * wy;
+            *b_dst = b0 * wy0 + b1 * wy;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SceneLightingState {
+    pub mode: String,
+    pub luma_enter: f32,
+    pub luma_exit: f32,
+    pub ema_luma: f32,
+    pub is_night: bool,
+    initialized: bool,
+}
+
+impl SceneLightingState {
+    pub fn new(mode: &str, luma_enter: f32, luma_exit: f32) -> Self {
+        let m = mode.trim().to_ascii_lowercase();
+        let is_night = m == "on";
+        Self {
+            mode: m,
+            luma_enter,
+            luma_exit: luma_exit.max(luma_enter),
+            ema_luma: 128.0,
+            is_night,
+            initialized: false,
+        }
+    }
+
+    pub fn update(&mut self, rgb: &[u8], w: u32, h: u32) -> bool {
+        let sample = sample_mean_luma_stride16(rgb, w, h);
+        if !self.initialized {
+            self.ema_luma = sample;
+            self.initialized = true;
+            if self.mode == "auto" {
+                self.is_night = sample < self.luma_enter;
+            }
+        } else {
+            self.ema_luma = self.ema_luma * 0.98 + sample * 0.02;
+        }
+        match self.mode.as_str() {
+            "on" => self.is_night = true,
+            "off" => self.is_night = false,
+            _ => {
+                if !self.is_night && self.ema_luma < self.luma_enter {
+                    self.is_night = true;
+                } else if self.is_night && self.ema_luma > self.luma_exit {
+                    self.is_night = false;
+                }
+            }
+        }
+        self.is_night
+    }
+}
+
+pub fn sample_mean_luma_stride16(rgb: &[u8], w: u32, h: u32) -> f32 {
+    let sw = w as usize;
+    let sh = h as usize;
+    if sw == 0 || sh == 0 || rgb.len() < sw * sh * 3 {
+        return 128.0;
+    }
+    let stride = sw * 3;
+    let mut sum = 0.0f64;
+    let mut count = 0u64;
+    for y in (0..sh).step_by(16) {
+        let row = &rgb[y * stride..(y + 1) * stride];
+        for x in (0..sw).step_by(16) {
+            let i = x * 3;
+            sum += 0.299 * row[i] as f64 + 0.587 * row[i + 1] as f64 + 0.114 * row[i + 2] as f64;
+            count += 1;
+        }
+    }
+    if count == 0 { 128.0 } else { (sum / count as f64) as f32 }
+}
+
+struct PatchStats {
+    mean_luma: f32,
+    std_luma: f32,
+    sat_frac: f32,
+    edge_mean: f32,
+    inner_mean: f32,
+    outer_mean: f32,
+    inner_sat_frac: f32,
+}
+
+fn sample_patch_8x8(rgb: &[u8], w: u32, h: u32, xyxy: [f32; 4]) -> PatchStats {
+    let sw = w as usize;
+    let sh = h as usize;
+    let mut grid = [0.0f32; 64];
+    if sw == 0 || sh == 0 || rgb.len() < sw * sh * 3 {
+        return PatchStats {
+            mean_luma: 0.0,
+            std_luma: 0.0,
+            sat_frac: 0.0,
+            edge_mean: 0.0,
+            inner_mean: 0.0,
+            outer_mean: 0.0,
+            inner_sat_frac: 0.0,
+        };
+    }
+    let x1 = xyxy[0].clamp(0.0, (sw - 1) as f32);
+    let y1 = xyxy[1].clamp(0.0, (sh - 1) as f32);
+    let x2 = xyxy[2].clamp(x1, (sw - 1) as f32);
+    let y2 = xyxy[3].clamp(y1, (sh - 1) as f32);
+    let bw = (x2 - x1).max(1.0);
+    let bh = (y2 - y1).max(1.0);
+    let stride = sw * 3;
+
+    let mut sum = 0.0f32;
+    let mut sat = 0u32;
+    let mut inner_sum = 0.0f32;
+    let mut inner_sat = 0u32;
+    let mut outer_sum = 0.0f32;
+
+    for gy in 0..8 {
+        let py = (y1 + (gy as f32 + 0.5) * bh / 8.0).round() as usize;
+        let py = py.min(sh - 1);
+        for gx in 0..8 {
+            let px = (x1 + (gx as f32 + 0.5) * bw / 8.0).round() as usize;
+            let px = px.min(sw - 1);
+            let idx = py * stride + px * 3;
+            let luma = 0.299 * rgb[idx] as f32
+                + 0.587 * rgb[idx + 1] as f32
+                + 0.114 * rgb[idx + 2] as f32;
+            grid[gy * 8 + gx] = luma;
+            sum += luma;
+            let is_sat = luma >= 230.0;
+            if is_sat {
+                sat += 1;
+            }
+            if (2..=5).contains(&gx) && (2..=5).contains(&gy) {
+                inner_sum += luma;
+                if is_sat {
+                    inner_sat += 1;
+                }
+            } else {
+                outer_sum += luma;
+            }
+        }
+    }
+
+    let mean_luma = sum / 64.0;
+    let var = grid.iter().map(|&l| (l - mean_luma) * (l - mean_luma)).sum::<f32>() / 64.0;
+    let mut edge_sum = 0.0f32;
+    let mut edge_cnt = 0u32;
+    for gy in 0..8 {
+        for gx in 0..8 {
+            let cur = grid[gy * 8 + gx];
+            if gx + 1 < 8 {
+                edge_sum += (cur - grid[gy * 8 + gx + 1]).abs();
+                edge_cnt += 1;
+            }
+            if gy + 1 < 8 {
+                edge_sum += (cur - grid[(gy + 1) * 8 + gx]).abs();
+                edge_cnt += 1;
+            }
+        }
+    }
+
+    PatchStats {
+        mean_luma,
+        std_luma: var.sqrt(),
+        sat_frac: sat as f32 / 64.0,
+        edge_mean: edge_sum / edge_cnt.max(1) as f32,
+        inner_mean: inner_sum / 16.0,
+        outer_mean: outer_sum / 48.0,
+        inner_sat_frac: inner_sat as f32 / 16.0,
+    }
+}
+
+fn is_road_glare_ahead(det: &Detection, anchors: &[&Detection], zones: &[ZoneEntry]) -> bool {
+    let (cx, cy) = det.centroid();
+    let cand_area = det.area();
+    for anc in anchors {
+        if anc.confidence < 0.55 || cand_area > 0.75 * anc.area() {
+            continue;
+        }
+        let (acx, acy) = anc.centroid();
+        let aw = (anc.xyxy[2] - anc.xyxy[0]).max(30.0) as f64;
+        let ah = (anc.xyxy[3] - anc.xyxy[1]).max(40.0) as f64;
+        let vx = cx - acx;
+        let vy = cy - acy;
+        let dist = vx.hypot(vy);
+        if dist <= 5.0 || dist > 2.2 * ah {
+            continue;
+        }
+        for z in zones {
+            if z.dir_vecs.is_empty() || !point_in_polygon((acx, acy), &z.polygon) {
+                continue;
+            }
+            for &(dx, dy) in &z.dir_vecs {
+                let cos_a = (vx * dx + vy * dy) / dist;
+                let lat = (vx * -dy + vy * dx).abs();
+                if cos_a >= 0.80 && lat <= 0.65 * aw {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_twin_headlight_motor_split(det: &Detection, anchors: &[&Detection]) -> bool {
+    if det.class_id != MOTOR_CLS && !det.demoted_car {
+        return false;
+    }
+    let cand_area = det.area();
+    anchors.iter().any(|anc| {
+        anc.class_id == CAR_CLS
+            && !anc.demoted_car
+            && anc.confidence >= 0.50
+            && cand_area <= 0.55 * anc.area()
+            && (box_ioa(det.xyxy, anc.xyxy) >= 0.35 || box_iou(det.xyxy, anc.xyxy) >= 0.20)
+    })
+}
+
+pub fn filter_night_glare(
+    dets: Vec<Detection>,
+    rgb: &[u8],
+    w: u32,
+    h: u32,
+    zones: &[ZoneEntry],
+) -> (Vec<Detection>, u64) {
+    if dets.is_empty() || w == 0 || h == 0 || rgb.len() < (w as usize) * (h as usize) * 3 {
+        return (dets, 0);
+    }
+    let anchors: Vec<&Detection> = dets.iter().filter(|d| d.confidence >= 0.50).collect();
+    let mut keep = Vec::with_capacity(dets.len());
+    let mut dropped = 0u64;
+
+    for det in &dets {
+        if det.confidence >= 0.50 {
+            keep.push(det.clone());
+            continue;
+        }
+        let s = sample_patch_8x8(rgb, w, h, det.xyxy);
+        let pure_bloom = (s.mean_luma >= 200.0 && s.std_luma < 35.0)
+            || (s.sat_frac >= 0.25 && s.edge_mean < 38.0)
+            || (s.inner_sat_frac >= 0.40 && s.outer_mean < s.inner_mean * 0.72);
+        let bright_reflection = s.mean_luma >= 120.0 || s.sat_frac >= 0.12;
+        let drop = pure_bloom
+            || (bright_reflection && is_road_glare_ahead(det, &anchors, zones))
+            || ((s.sat_frac >= 0.12 || s.mean_luma >= 140.0)
+                && is_twin_headlight_motor_split(det, &anchors));
+        if drop {
+            dropped += 1;
+        } else {
+            keep.push(det.clone());
+        }
+    }
+    (keep, dropped)
 }
 
 /// Bilinear resize RGB24 -> NCHW float32 normalized to [0.0, 1.0].
@@ -747,17 +1153,18 @@ pub struct PreparedInput {
     pub orig_h: u32,
 }
 
-pub fn prepare_input_into(
+pub fn prepare_input_into_with_lut(
     rgb: &[u8],
     orig_w: u32,
     orig_h: u32,
     imgsz: u32,
     input_name: &str,
     _input_is_f16: bool,
+    lut: Option<&[f32; 256]>,
     mut buf: Vec<f32>,
 ) -> Result<PreparedInput> {
     let sz = imgsz.max(32);
-    resize_rgb_bilinear_into(rgb, orig_w, orig_h, sz, sz, &mut buf);
+    resize_rgb_bilinear_into_with_lut(rgb, orig_w, orig_h, sz, sz, lut, &mut buf);
     Ok(PreparedInput {
         input_name: input_name.to_string(),
         nchw_f32: buf,
@@ -765,6 +1172,18 @@ pub fn prepare_input_into(
         orig_w,
         orig_h,
     })
+}
+
+pub fn prepare_input_into(
+    rgb: &[u8],
+    orig_w: u32,
+    orig_h: u32,
+    imgsz: u32,
+    input_name: &str,
+    input_is_f16: bool,
+    buf: Vec<f32>,
+) -> Result<PreparedInput> {
+    prepare_input_into_with_lut(rgb, orig_w, orig_h, imgsz, input_name, input_is_f16, None, buf)
 }
 
 pub fn prepare_input(
@@ -1422,5 +1841,156 @@ mod tests {
         let kept_t = suppress_duplicates_and_nested(vec![truck.clone(), cabin], 0.65);
         assert_eq!(kept_t.len(), 1);
         assert_eq!(kept_t[0].class_id, TRUCK_CLS);
+    }
+
+    #[test]
+    fn test_perspective_linear_and_quadratic_scaling() {
+        let l_far = perspective_linear_scale_for_y(100.0, Some(100.0), Some(300.0), Some(500.0), 0.25, 2.25, true);
+        let l_mid = perspective_linear_scale_for_y(300.0, Some(100.0), Some(300.0), Some(500.0), 0.25, 2.25, true);
+        let l_near = perspective_linear_scale_for_y(500.0, Some(100.0), Some(300.0), Some(500.0), 0.25, 2.25, true);
+        let l_above = perspective_linear_scale_for_y(0.0, Some(100.0), Some(300.0), Some(500.0), 0.25, 2.25, true);
+        let l_below = perspective_linear_scale_for_y(700.0, Some(100.0), Some(300.0), Some(500.0), 0.25, 2.25, true);
+
+        assert!((l_far - 0.5).abs() < 1e-6);
+        assert!((l_mid - 1.0).abs() < 1e-6);
+        assert!((l_near - 1.5).abs() < 1e-6);
+        assert!(l_above >= 0.55 * l_far && l_above < l_far);
+        assert!((l_below - l_near).abs() < 1e-6);
+
+        let a_far = perspective_scale_for_y(100.0, Some(100.0), Some(300.0), Some(500.0), 0.25, 2.25, true);
+        let a_near = perspective_scale_for_y(500.0, Some(100.0), Some(300.0), Some(500.0), 0.25, 2.25, true);
+        assert!((a_far - 0.25).abs() < 1e-6);
+        assert!((a_near - 2.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_confidence_gated_demotion_and_linear_truck_height() {
+        let zone = CanonicalZone {
+            id: "z".to_string(),
+            name: "Z".to_string(),
+            direction: "down".to_string(),
+            color: "#fff".to_string(),
+            points: vec![[0, 100], [100, 100], [100, 500], [0, 500]],
+            polygon: vec![[0, 100], [100, 100], [100, 500], [0, 500]],
+        };
+        // High-conf car at 60% of eff_car_area stays CAR; low-conf car demotes to MOTOR.
+        let hi_car = Detection::new([0.0, 260.0, 40.0, 305.0], 0.80, CAR_CLS); // area=1800, y2=305 (~mid)
+        let lo_car = Detection::new([0.0, 260.0, 40.0, 305.0], 0.60, CAR_CLS);
+        // High-conf bus stays BUS; low-conf bus demotes; truck always uses full sweep.
+        let hi_bus = Detection::new([0.0, 200.0, 85.0, 300.0], 0.80, BUS_CLS); // area=8500 < 0.75*12000
+        let lo_bus = Detection::new([0.0, 200.0, 85.0, 300.0], 0.60, BUS_CLS);
+        let trk = Detection::new([0.0, 200.0, 85.0, 300.0], 0.85, TRUCK_CLS);
+
+        let out = apply_size_heuristics(
+            vec![hi_car, lo_car, hi_bus, lo_bus, trk],
+            12000.0,
+            3000.0,
+            0.07,
+            Some(720),
+            &[zone],
+            true,
+            0.25,
+            2.25,
+        );
+        assert_eq!(out[0].class_id, CAR_CLS);
+        assert_eq!(out[0].raw_class_id, CAR_CLS);
+        assert!(!out[0].demoted_car);
+        assert_eq!(out[1].class_id, MOTOR_CLS);
+        assert_eq!(out[1].raw_class_id, CAR_CLS);
+        assert!(out[1].demoted_car);
+        assert_eq!(out[2].class_id, BUS_CLS);
+        assert_eq!(out[3].class_id, CAR_CLS);
+        assert!(out[3].reclassified);
+        assert_eq!(out[3].raw_class_id, BUS_CLS);
+        assert_eq!(out[4].class_id, CAR_CLS);
+        assert!(out[4].reclassified);
+        assert_eq!(out[4].raw_class_id, TRUCK_CLS);
+        // Effective truck height scales linearly with sqrt(area_scale).
+        let lin = perspective_linear_scale_for_y(300.0, Some(100.0), Some(300.0), Some(500.0), 0.25, 2.25, true);
+        assert!((out[4].effective_truck_min_height - (720.0 * 0.07 * lin) as f32).abs() < 1e-2);
+    }
+
+    #[test]
+    fn test_scene_lighting_hysteresis_and_modes() {
+        let dark = vec![20u8; 64 * 64 * 3];
+        let mid = vec![75u8; 64 * 64 * 3];
+        let bright = vec![140u8; 64 * 64 * 3];
+
+        let mut st = SceneLightingState::new("auto", 65.0, 85.0);
+        assert!(st.update(&dark, 64, 64));
+        // Inside hysteresis band (65..=85), stay night.
+        for _ in 0..80 {
+            st.update(&mid, 64, 64);
+        }
+        assert!(st.is_night);
+        // Sustained bright frames push EMA above 85 -> day.
+        for _ in 0..120 {
+            st.update(&bright, 64, 64);
+        }
+        assert!(!st.is_night);
+        // Inside hysteresis band again, stay day.
+        for _ in 0..80 {
+            st.update(&mid, 64, 64);
+        }
+        assert!(!st.is_night);
+
+        let mut forced_on = SceneLightingState::new("on", 65.0, 85.0);
+        assert!(forced_on.update(&bright, 64, 64));
+        let mut forced_off = SceneLightingState::new("off", 65.0, 85.0);
+        assert!(!forced_off.update(&dark, 64, 64));
+    }
+
+    #[test]
+    fn test_filter_night_glare_drops_bloom_keeps_textured_vehicle() {
+        let w = 200u32;
+        let h = 200u32;
+        let mut rgb = vec![18u8; (w * h * 3) as usize];
+        // Synthetic bloom patch at [20..80, 20..80]
+        for y in 20..80 {
+            for x in 20..80 {
+                let d = ((x as f32 - 50.0).powi(2) + (y as f32 - 50.0).powi(2)).sqrt();
+                let v = if d < 18.0 {
+                    255u8
+                } else {
+                    (255.0 * (1.0 - ((d - 18.0) / 18.0)).clamp(0.0, 1.0)) as u8
+                };
+                let i = ((y * w + x) * 3) as usize;
+                rgb[i] = v;
+                rgb[i + 1] = v;
+                rgb[i + 2] = v;
+            }
+        }
+        // Textured night vehicle at [110..170, 110..170]
+        for y in 110..170 {
+            for x in 110..170 {
+                let stripe = if ((x / 8) + (y / 8)) % 2 == 0 { 115u8 } else { 32u8 };
+                let i = ((y * w + x) * 3) as usize;
+                rgb[i] = stripe;
+                rgb[i + 1] = stripe.saturating_add(10);
+                rgb[i + 2] = stripe.saturating_add(20);
+            }
+        }
+        let bloom_det = Detection::new([20.0, 20.0, 80.0, 80.0], 0.40, CAR_CLS);
+        let veh_det = Detection::new([110.0, 110.0, 170.0, 170.0], 0.40, CAR_CLS);
+        let (kept, dropped) = filter_night_glare(vec![bloom_det, veh_det.clone()], &rgb, w, h, &[]);
+        assert_eq!(dropped, 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].xyxy, veh_det.xyxy);
+    }
+
+    #[test]
+    fn test_vertical_motor_rider_split_suppressed_while_two_bikes_kept() {
+        // Scooter + upper rider/backpack split (horizontally aligned, partial vertical overlap, smaller <= 0.68x).
+        let scooter = Detection::new([200.0, 300.0, 275.0, 375.0], 0.78, MOTOR_CLS); // 5625px
+        let rider = Detection::new([212.0, 270.0, 258.0, 320.0], 0.52, MOTOR_CLS); // 2300px, ioa=0.40
+        let out_split = suppress_duplicates_and_nested(vec![scooter.clone(), rider], 0.45);
+        assert_eq!(out_split.len(), 1);
+        assert_eq!(out_split[0].xyxy, scooter.xyxy);
+
+        // Two distinct side-by-side motorcycles -> both kept.
+        let bike_a = Detection::new([200.0, 300.0, 260.0, 370.0], 0.80, MOTOR_CLS);
+        let bike_b = Detection::new([275.0, 305.0, 335.0, 375.0], 0.78, MOTOR_CLS);
+        let out_two = suppress_duplicates_and_nested(vec![bike_a, bike_b], 0.45);
+        assert_eq!(out_two.len(), 2);
     }
 }

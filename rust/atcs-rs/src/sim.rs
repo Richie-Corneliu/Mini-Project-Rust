@@ -661,6 +661,7 @@ async fn run_simulated_node(
                 trails,
                 show_diagnostics,
                 show_zone_labels: true,
+                ..Default::default()
             };
             let name_r = node_name.clone();
             let zones_r = zone_entries.clone();

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import List, Optional, Sequence, Tuple, Union
 
+import cv2
 import numpy as np
 import supervision as sv
 from pathlib import Path
@@ -30,6 +32,32 @@ DEFAULT_SCALE_NEAR = 1.95
 MIN_PERSPECTIVE_SPAN_PX = 40.0
 
 
+def perspective_linear_scale_for_y(
+    y: float,
+    far: Optional[float],
+    mid: Optional[float],
+    near: Optional[float],
+    scale_far: float,
+    scale_near: float,
+    perspective_scaling: bool = True,
+) -> float:
+    """Center-anchored 1D linear perspective scale along image Y."""
+    if not perspective_scaling or far is None or near is None or (near - far) < MIN_PERSPECTIVE_SPAN_PX:
+        return 1.0
+    mid_raw = 0.5 * (far + near) if mid is None else float(mid)
+    y_mid = float(np.clip(mid_raw, far + 1.0, near - 1.0))
+    lin_far = math.sqrt(max(0.04, float(scale_far)))
+    lin_near = math.sqrt(max(0.04, float(scale_near)))
+    yf = float(y)
+    if yf < far:
+        return float(max(0.55 * lin_far, lin_far + ((yf - far) / (y_mid - far)) * (1.0 - lin_far)))
+    if yf <= y_mid:
+        t = (yf - far) / (y_mid - far)
+        return float(lin_far + t * (1.0 - lin_far))
+    t = float(np.clip((yf - y_mid) / (near - y_mid), 0.0, 1.0))
+    return float(1.0 + t * (lin_near - 1.0))
+
+
 def perspective_scale_for_y(
     y: float,
     far: Optional[float],
@@ -39,17 +67,11 @@ def perspective_scale_for_y(
     scale_near: float,
     perspective_scaling: bool = True,
 ) -> float:
-    """Center-anchored piecewise linear scale along image Y."""
-    if not perspective_scaling or far is None or near is None or (near - far) < MIN_PERSPECTIVE_SPAN_PX:
-        return 1.0
-    mid_raw = 0.5 * (far + near) if mid is None else float(mid)
-    y_mid = float(np.clip(mid_raw, far + 1.0, near - 1.0))
-    yf = float(y)
-    if yf <= y_mid:
-        t = float(np.clip((yf - far) / (y_mid - far), 0.0, 1.0))
-        return float(scale_far + t * (1.0 - scale_far))
-    t = float(np.clip((yf - y_mid) / (near - y_mid), 0.0, 1.0))
-    return float(1.0 + t * (scale_near - 1.0))
+    """Quadratic area scale matching the squared 1D linear perspective factor."""
+    lin = perspective_linear_scale_for_y(
+        y, far, mid, near, scale_far, scale_near, perspective_scaling=perspective_scaling
+    )
+    return float(lin * lin)
 
 
 def _polygons_cache_key(polygons: Optional[Sequence]):
@@ -131,7 +153,18 @@ def reclassify_small_trucks(dets: sv.Detections,
     heights = xyxy[:, 3] - xyxy[:, 1]
     area_fail = (thr > 0) & (areas < thr)
     height_fail = (h_thr > 0) & (heights < h_thr)
-    demote = np.isin(dets.class_id, truck_classes) & (area_fail | height_fail)
+    is_bus = dets.class_id == 5
+    bus_area_fail = (thr > 0) & (areas < 0.75 * thr)
+    bus_h_fail = (h_thr > 0) & (heights < 0.85 * h_thr)
+    confs = dets.confidence
+    if confs is not None and len(confs) == len(dets):
+        bus_conf_ok = confs < 0.70
+    else:
+        bus_conf_ok = np.ones(len(dets), dtype=bool)
+    is_other_truck = np.isin(dets.class_id, truck_classes) & ~is_bus
+    demote = (is_bus & (bus_area_fail | bus_h_fail) & bus_conf_ok) | (
+        is_other_truck & (area_fail | height_fail)
+    )
     if demote.any():
         cls = dets.class_id.copy()
         cls[demote] = car_class
@@ -163,7 +196,12 @@ def reclassify_small_cars(dets: sv.Detections,
         return dets
     xyxy = dets.xyxy
     areas = (xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1])
-    demote = (dets.class_id == car_class) & (thr > 0) & (areas < thr)
+    confs = dets.confidence
+    if confs is not None and len(confs) == len(dets):
+        conf_ok = (confs < 0.72) | (areas < 0.45 * thr)
+    else:
+        conf_ok = np.ones(len(dets), dtype=bool)
+    demote = (dets.class_id == car_class) & (thr > 0) & (areas < thr) & conf_ok
     if demote.any():
         cls = dets.class_id.copy()
         cls[demote] = motor_class
@@ -182,6 +220,8 @@ def apply_size_heuristics(dets: sv.Detections,
     """Both tier demotions in one call. Car sweep first so a truck demoted to
     car by the second sweep lands on car (its final class) and is never
     re-demoted to motorcycle by the car threshold."""
+    if dets.class_id is not None and len(dets) > 0 and "raw_class_id" not in dets.data:
+        dets.data["raw_class_id"] = dets.class_id.copy()
     dets = reclassify_small_cars(dets, car_min_area)
     return reclassify_small_trucks(dets, truck_min_area, truck_min_height=truck_min_height)
 
@@ -218,6 +258,258 @@ def centroids(xyxy: np.ndarray) -> np.ndarray:
 
 _HALF_TRUE = ("1", "true", "yes", "on")
 _HALF_AUTO = ("", "auto", "none", "null")
+_DIR_VECTORS: dict = {
+    "down": (0.0, 1.0),
+    "up": (0.0, -1.0),
+    "left": (-1.0, 0.0),
+    "right": (1.0, 0.0),
+    "down-left": (-1.0, 1.0),
+    "down-right": (1.0, 1.0),
+    "up-left": (-1.0, -1.0),
+    "up-right": (1.0, -1.0),
+}
+NIGHT_GLARE_MAX_CONF = 0.50
+
+
+def estimate_frame_luma(frame: Optional[np.ndarray], stride: int = 16) -> float:
+    """Stride-sampled BT.601 luminance estimate for OpenCV BGR or grayscale frames."""
+    if frame is None or not hasattr(frame, "shape") or frame.size == 0 or frame.ndim < 2:
+        return 128.0
+    step = max(1, int(stride))
+    sample = frame[::step, ::step]
+    if sample.ndim == 2:
+        return float(np.mean(sample))
+    return float(
+        np.mean(
+            0.114 * sample[..., 0]
+            + 0.587 * sample[..., 1]
+            + 0.299 * sample[..., 2]
+        )
+    )
+
+
+def _build_night_tone_map_lut() -> np.ndarray:
+    """Precomputed shadow-lift + soft highlight roll-off LUT for night frames."""
+    x = np.arange(256, dtype=np.float32) / 255.0
+    y = np.power(x, 0.82)
+    y = np.where(y > 0.78, 0.78 + (y - 0.78) * 0.65, y)
+    return np.clip(np.round(y * 255.0), 0, 255).astype(np.uint8)
+
+
+_NIGHT_TONE_LUT = _build_night_tone_map_lut()
+
+
+class SceneLightingState:
+    """EMA-smoothed day/night state with hysteresis thresholds."""
+
+    def __init__(self, mode: str = "auto", luma_enter: float = 65.0,
+                 luma_exit: float = 85.0, ema_alpha: float = 0.02) -> None:
+        self.mode = self._normalize_mode(mode)
+        self.luma_enter = float(luma_enter)
+        self.luma_exit = float(luma_exit)
+        self.ema_alpha = float(ema_alpha)
+        self.ema_luma: Optional[float] = None
+        self.is_night: bool = (self.mode == "on")
+
+    @staticmethod
+    def _normalize_mode(mode: str) -> str:
+        m = str(mode or "auto").strip().lower()
+        return m if m in ("auto", "on", "off") else "auto"
+
+    def configure(self, mode: Optional[str] = None,
+                  luma_enter: Optional[float] = None,
+                  luma_exit: Optional[float] = None) -> None:
+        if mode is not None:
+            self.mode = self._normalize_mode(mode)
+        if luma_enter is not None:
+            self.luma_enter = float(luma_enter)
+        if luma_exit is not None:
+            self.luma_exit = float(luma_exit)
+        if self.mode == "on":
+            self.is_night = True
+        elif self.mode == "off":
+            self.is_night = False
+
+    def update(self, frame: np.ndarray) -> bool:
+        luma = estimate_frame_luma(frame)
+        if self.ema_luma is None:
+            self.ema_luma = luma
+        else:
+            a = self.ema_alpha
+            self.ema_luma = a * luma + (1.0 - a) * self.ema_luma
+        if self.mode == "on":
+            self.is_night = True
+        elif self.mode == "off":
+            self.is_night = False
+        elif not self.is_night and self.ema_luma <= self.luma_enter:
+            self.is_night = True
+        elif self.is_night and self.ema_luma >= self.luma_exit:
+            self.is_night = False
+        return self.is_night
+
+
+def _extract_zone_dir_specs(zones: Optional[Sequence]) -> List[Tuple[Optional[np.ndarray], List[Tuple[float, float]]]]:
+    if not zones:
+        return []
+    out: List[Tuple[Optional[np.ndarray], List[Tuple[float, float]]]] = []
+    for z in zones:
+        raw_dirs = None
+        raw_pts = None
+        if isinstance(z, dict):
+            raw_dirs = z.get("allowed_directions")
+            if raw_dirs is None:
+                zd = str(z.get("direction") or "").strip().lower()
+                if zd in _DIR_VECTORS:
+                    raw_dirs = [zd]
+            raw_pts = z.get("points") if z.get("points") is not None else z.get("polygon")
+        else:
+            raw_dirs = getattr(z, "allowed_directions", None)
+            if raw_dirs is None:
+                zd = str(getattr(z, "direction", "") or "").strip().lower()
+                if zd in _DIR_VECTORS:
+                    raw_dirs = [zd]
+            raw_pts = getattr(z, "polygon", None)
+        if not raw_dirs:
+            continue
+        vecs: List[Tuple[float, float]] = []
+        for spec in raw_dirs:
+            if isinstance(spec, str):
+                vec = _DIR_VECTORS.get(spec.strip().lower().replace("_", "-"))
+                if vec is None:
+                    continue
+                dx, dy = vec
+            else:
+                dx, dy = float(spec[0]), float(spec[1])
+            norm = math.hypot(dx, dy)
+            if norm > 1e-6:
+                vecs.append((dx / norm, dy / norm))
+        if not vecs:
+            continue
+        contour: Optional[np.ndarray] = None
+        if raw_pts is not None:
+            arr = np.asarray(raw_pts, dtype=np.float32).reshape(-1, 2)
+            if arr.shape[0] >= 3:
+                contour = arr.reshape(-1, 1, 2)
+        out.append((contour, vecs))
+    return out
+
+
+def _sample_patch_stats(frame: np.ndarray, box: np.ndarray) -> Optional[Tuple[float, float, float, float, float, float, float]]:
+    fh, fw = frame.shape[:2]
+    x1 = max(0, min(fw - 1, int(math.floor(float(box[0])))))
+    y1 = max(0, min(fh - 1, int(math.floor(float(box[1])))))
+    x2 = max(x1 + 1, min(fw, int(math.ceil(float(box[2])))))
+    y2 = max(y1 + 1, min(fh, int(math.ceil(float(box[3])))))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    ys = np.linspace(y1, y2 - 1, 8, dtype=int)
+    xs = np.linspace(x1, x2 - 1, 8, dtype=int)
+    patch = frame[np.ix_(ys, xs)].astype(np.float32)
+    if patch.ndim == 2:
+        luma = patch
+        sat = np.zeros_like(luma)
+    else:
+        luma = 0.114 * patch[..., 0] + 0.587 * patch[..., 1] + 0.299 * patch[..., 2]
+        sat = np.max(patch, axis=2) - np.min(patch, axis=2)
+    mean_luma = float(np.mean(luma))
+    std_luma = float(np.std(luma))
+    mean_sat = float(np.mean(sat))
+    sat_frac = float(np.mean(luma >= 235.0))
+    dark_frac = float(np.mean(luma <= 40.0))
+    mid_frac = float(np.mean((luma > 40.0) & (luma < 200.0)))
+    gx = float(np.mean(np.abs(np.diff(luma, axis=1))))
+    gy = float(np.mean(np.abs(np.diff(luma, axis=0))))
+    return mean_luma, std_luma, mean_sat, sat_frac, dark_frac, mid_frac, 0.5 * (gx + gy)
+
+
+def filter_night_glare(
+    dets: sv.Detections,
+    frame: Optional[np.ndarray],
+    zones: Optional[Sequence] = None,
+) -> Tuple[sv.Detections, int]:
+    """Drop low-conf (<0.50) night headlight bloom, road reflections, and twin-lamp motor splits."""
+    if (dets is None or len(dets) == 0 or frame is None
+            or dets.confidence is None or dets.class_id is None):
+        return dets, 0
+    xyxy = dets.xyxy
+    confs = dets.confidence
+    cls_ids = dets.class_id
+    n = len(dets)
+    keep = np.ones(n, dtype=bool)
+    areas = np.maximum(0.0, xyxy[:, 2] - xyxy[:, 0]) * np.maximum(0.0, xyxy[:, 3] - xyxy[:, 1])
+    cents = centroids(xyxy)
+    zone_specs = _extract_zone_dir_specs(zones)
+
+    for i in range(n):
+        ci = float(confs[i])
+        if ci >= NIGHT_GLARE_MAX_CONF:
+            continue
+        stats = _sample_patch_stats(frame, xyxy[i])
+        if stats is None:
+            continue
+        mean_luma, std_luma, mean_sat, sat_frac, dark_frac, mid_frac, grad = stats
+
+        # Rule 1: pure bloom/flare with saturated core and little mid-tone structure.
+        is_bloom = (
+            (sat_frac >= 0.30 and mean_sat < 28.0 and mid_frac < 0.35)
+            or (sat_frac >= 0.18 and dark_frac >= 0.45 and mid_frac < 0.25 and grad < 14.0)
+            or (mean_luma > 210.0 and std_luma < 22.0 and mean_sat < 25.0)
+        )
+        if is_bloom:
+            keep[i] = False
+            continue
+
+        bright_enough = (mean_luma >= 145.0 or sat_frac >= 0.10)
+        if not bright_enough:
+            continue
+
+        # Rule 2: road reflection ahead of a confident vehicle along its zone flow.
+        if zone_specs:
+            for j in range(n):
+                if j == i or float(confs[j]) < 0.55 or areas[i] > 0.75 * areas[j]:
+                    continue
+                anchor_pt = (float(cents[j, 0]), float(cents[j, 1]))
+                anchor_dirs = [
+                    vec
+                    for contour, vecs in zone_specs
+                    if contour is None or cv2.pointPolygonTest(contour, anchor_pt, False) >= 0
+                    for vec in vecs
+                ]
+                if not anchor_dirs:
+                    continue
+                dx = float(cents[i, 0] - anchor_pt[0])
+                dy = float(cents[i, 1] - anchor_pt[1])
+                dist = math.hypot(dx, dy)
+                max_dim = max(float(xyxy[j, 2] - xyxy[j, 0]), float(xyxy[j, 3] - xyxy[j, 1]), 1.0)
+                if dist <= 1e-6 or dist > 1.8 * max_dim:
+                    continue
+                ux, uy = dx / dist, dy / dist
+                if any(
+                    ux * vx + uy * vy >= 0.75 and abs(dx * (-vy) + dy * vx) <= 0.75 * max_dim
+                    for vx, vy in anchor_dirs
+                ):
+                    keep[i] = False
+                    break
+            if not keep[i]:
+                continue
+
+        # Rule 3: twin-headlight motor split overlapping a confident car box.
+        if int(cls_ids[i]) == MOTOR_CLS and areas[i] > 0.0:
+            cx_i, cy_i = float(cents[i, 0]), float(cents[i, 1])
+            for j in range(n):
+                if j == i or int(cls_ids[j]) != CAR_CLS or float(confs[j]) < 0.45:
+                    continue
+                ix1, iy1 = max(float(xyxy[i, 0]), float(xyxy[j, 0])), max(float(xyxy[i, 1]), float(xyxy[j, 1]))
+                ix2, iy2 = min(float(xyxy[i, 2]), float(xyxy[j, 2])), min(float(xyxy[i, 3]), float(xyxy[j, 3]))
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                ioa = inter / max(float(areas[i]), 1e-6)
+                inside = (xyxy[j, 0] <= cx_i <= xyxy[j, 2] and xyxy[j, 1] <= cy_i <= xyxy[j, 3])
+                if ioa >= 0.55 or (inside and areas[i] < 0.40 * areas[j]):
+                    keep[i] = False
+                    break
+
+    dropped = int(n - int(np.sum(keep)))
+    return (dets[keep] if dropped > 0 else dets), dropped
 
 
 def resolve_half(half, device: str = "cuda:0") -> bool:
@@ -257,7 +549,13 @@ class Detector:
                  y_ref_near: Optional[float] = None,
                  scale_far: float = DEFAULT_SCALE_FAR,
                  scale_near: float = DEFAULT_SCALE_NEAR,
-                 polygons: Optional[Sequence] = None) -> None:
+                 polygons: Optional[Sequence] = None,
+                 night_mode: str = "auto",
+                 night_luma_enter: float = 65.0,
+                 night_luma_exit: float = 85.0,
+                 night_conf_boost: float = 0.08,
+                 night_glare_filter: bool = True,
+                 night_tone_map: bool = False) -> None:
         import torch
         from ultralytics import RTDETR
 
@@ -277,6 +575,18 @@ class Detector:
         self.y_ref_mid = None if y_ref_mid is None else float(y_ref_mid)
         self.scale_far = float(scale_far)
         self.scale_near = float(scale_near)
+        self.night_mode = SceneLightingState._normalize_mode(night_mode)
+        self.night_luma_enter = float(night_luma_enter)
+        self.night_luma_exit = float(night_luma_exit)
+        self.night_conf_boost = float(night_conf_boost)
+        self.night_glare_filter = bool(night_glare_filter)
+        self.night_tone_map = bool(night_tone_map)
+        self.lighting = SceneLightingState(
+            mode=self.night_mode,
+            luma_enter=self.night_luma_enter,
+            luma_exit=self.night_luma_exit,
+        )
+        self.last_glare_dropped = 0
         self._batch_supported: bool = True
         self._poly_bounds_cache: Optional[Tuple[object, Tuple[Optional[float], Optional[float]]]] = None
         if polygons is not None:
@@ -348,6 +658,34 @@ class Detector:
         sn = self.scale_near if scale_near is None else float(scale_near)
         return perspective_scale_for_y(y, far, mid, near, sf, sn, perspective_scaling=ps)
 
+    def update_night_config(
+        self,
+        *,
+        night_mode: Optional[str] = None,
+        night_luma_enter: Optional[float] = None,
+        night_luma_exit: Optional[float] = None,
+        night_conf_boost: Optional[float] = None,
+        night_glare_filter: Optional[bool] = None,
+        night_tone_map: Optional[bool] = None,
+    ) -> None:
+        if night_mode is not None:
+            self.night_mode = SceneLightingState._normalize_mode(night_mode)
+        if night_luma_enter is not None:
+            self.night_luma_enter = float(night_luma_enter)
+        if night_luma_exit is not None:
+            self.night_luma_exit = float(night_luma_exit)
+        if night_conf_boost is not None:
+            self.night_conf_boost = float(night_conf_boost)
+        if night_glare_filter is not None:
+            self.night_glare_filter = bool(night_glare_filter)
+        if night_tone_map is not None:
+            self.night_tone_map = bool(night_tone_map)
+        self.lighting.configure(
+            mode=self.night_mode,
+            luma_enter=self.night_luma_enter,
+            luma_exit=self.night_luma_exit,
+        )
+
     def _apply_size_heuristics(
         self,
         dets: sv.Detections,
@@ -365,6 +703,8 @@ class Detector:
     ) -> sv.Detections:
         if dets.class_id is None or len(dets) == 0:
             return dets
+        if "raw_class_id" not in dets.data:
+            dets.data["raw_class_id"] = dets.class_id.copy()
         base_truck = self.truck_min_area if truck_min_area is None else float(truck_min_area)
         base_car = self.car_min_area if car_min_area is None else float(car_min_area)
         h_ratio = (
@@ -403,22 +743,24 @@ class Detector:
             sn = self.scale_near if scale_near is None else float(scale_near)
             mid_raw = 0.5 * (far + near) if mid is None else float(mid)
             y_mid = float(np.clip(mid_raw, far + 1.0, near - 1.0))
+            lin_far = math.sqrt(max(0.04, sf))
+            lin_near = math.sqrt(max(0.04, sn))
             y2 = dets.xyxy[:, 3].astype(float, copy=False)
-            t_far = np.clip((y2 - far) / (y_mid - far), 0.0, 1.0)
-            t_near = np.clip((y2 - y_mid) / (near - y_mid), 0.0, 1.0)
-            scales = np.where(
-                y2 <= y_mid,
-                sf + t_far * (1.0 - sf),
-                1.0 + t_near * (sn - 1.0),
-            )
+            ratio_far = (y2 - far) / (y_mid - far)
+            lin_extrap = np.maximum(0.55 * lin_far, lin_far + ratio_far * (1.0 - lin_far))
+            lin_mid = lin_far + np.clip(ratio_far, 0.0, 1.0) * (1.0 - lin_far)
+            lin_near_i = 1.0 + np.clip((y2 - y_mid) / (near - y_mid), 0.0, 1.0) * (lin_near - 1.0)
+            lin_scales = np.where(y2 < far, lin_extrap, np.where(y2 <= y_mid, lin_mid, lin_near_i))
+            area_scales = lin_scales * lin_scales
         else:
-            scales = np.ones(len(dets), dtype=float)
-        eff_truck_areas = base_truck * scales
-        eff_truck_heights = base_truck_h * scales
+            lin_scales = np.ones(len(dets), dtype=float)
+            area_scales = lin_scales
+        eff_truck_areas = base_truck * area_scales
+        eff_truck_heights = base_truck_h * lin_scales
         out = apply_size_heuristics(
             dets,
             eff_truck_areas,
-            base_car * scales,
+            base_car * area_scales,
             truck_min_height=eff_truck_heights,
         )
         if out.class_id is not None and len(out):
@@ -475,10 +817,17 @@ class Detector:
             )
         )
 
+    def _prepare_infer_frame(self, frame: np.ndarray) -> np.ndarray:
+        lighting = getattr(self, "lighting", None)
+        if lighting is not None and lighting.is_night and getattr(self, "night_tone_map", False):
+            return cv2.LUT(frame, _NIGHT_TONE_LUT)
+        return frame
+
     def predict_raw(self, frame: np.ndarray) -> sv.Detections:
         """Run model inference and filter by confidence and minimum box area."""
+        infer_frame = self._prepare_infer_frame(frame)
         r = self.model.predict(
-            frame, conf=self.conf, imgsz=self.imgsz,
+            infer_frame, conf=self.conf, imgsz=self.imgsz,
             device=self.device, classes=self.classes,
             verbose=False,
         )[0]
@@ -525,13 +874,19 @@ class Detector:
                     y_ref_near: Optional[float] = None,
                     scale_far: Optional[float] = None,
                     scale_near: Optional[float] = None,
-                    truck_min_height_ratio: Optional[float] = None) -> sv.Detections:
-        """Run CPU cross-class NMS and perspective/size heuristics on raw detections."""
+                    truck_min_height_ratio: Optional[float] = None,
+                    frame: Optional[np.ndarray] = None,
+                    _update_lighting: bool = True) -> sv.Detections:
+        """Run CPU cross-class NMS, perspective/size heuristics, and night glare filter."""
+        lighting = getattr(self, "lighting", None)
+        if frame is not None and _update_lighting and lighting is not None:
+            lighting.update(frame)
         if dets is None or len(dets) == 0:
+            self.last_glare_dropped = 0
             return sv.Detections.empty() if dets is None else dets
         if dets.class_id is not None:
             dets = cross_class_nms(dets, self.duplicate_iou)
-        return self._apply_size_heuristics(
+        dets = self._apply_size_heuristics(
             dets,
             truck_min_area=truck_min_area,
             car_min_area=car_min_area,
@@ -545,6 +900,13 @@ class Detector:
             truck_min_height_ratio=truck_min_height_ratio,
             frame_height=frame_height,
         )
+        if (frame is not None and lighting is not None and lighting.is_night
+                and getattr(self, "night_glare_filter", True)):
+            dets, dropped = filter_night_glare(dets, frame, zones=polygons)
+            self.last_glare_dropped = dropped
+        else:
+            self.last_glare_dropped = 0
+        return dets
 
     def detect(self, frame: np.ndarray,
                truck_min_area: Optional[float] = None,
@@ -557,6 +919,9 @@ class Detector:
                scale_far: Optional[float] = None,
                scale_near: Optional[float] = None,
                truck_min_height_ratio: Optional[float] = None) -> sv.Detections:
+        lighting = getattr(self, "lighting", None)
+        if frame is not None and lighting is not None:
+            lighting.update(frame)
         fh = int(frame.shape[0]) if hasattr(frame, "shape") and len(frame.shape) >= 2 else None
         return self.postprocess(
             self.predict_raw(frame),
@@ -571,4 +936,6 @@ class Detector:
             scale_far=scale_far,
             scale_near=scale_near,
             truck_min_height_ratio=truck_min_height_ratio,
+            frame=frame,
+            _update_lighting=False,
         )

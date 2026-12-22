@@ -497,11 +497,13 @@ def test_truck_opening_still_reattributes_to_car():
 
 
 def test_small_car_demoted_to_motorcycle():
-    """Tiny car box (turning bike) -> motorcycle; normal car/truck untouched."""
-    d = _dets([[0, 0, 50, 50], [0, 100, 200, 300], [0, 400, 60, 460]],
-              [2, 2, 7])
-    out = reclassify_small_cars(d, car_min_area=3000)   # 2500 < 3000
-    assert list(out.class_id) == [3, 2, 7], out.class_id
+    """Low-conf or tiny (<0.45x) car box -> motorcycle; high-conf near-threshold car kept."""
+    d = _dets([[0, 0, 50, 50], [0, 100, 200, 300], [0, 400, 60, 460],
+               [100, 0, 150, 50], [200, 0, 230, 30]],
+              [2, 2, 7, 2, 2],
+              conf=[0.5, 0.9, 0.9, 0.9, 0.95])
+    out = reclassify_small_cars(d, car_min_area=3000)   # 2500 < 3000, 900 < 1350
+    assert list(out.class_id) == [3, 2, 7, 2, 3], out.class_id
 
 
 def test_size_heuristics_order_truck_to_car_not_motorcycle():
@@ -522,10 +524,11 @@ def test_small_car_demotion_disabled_and_empty():
 
 
 def test_small_bus_demoted_to_car():
-    """Bus (5) below truck_min_area is a pickup/box car -> car, not motor."""
-    d = _dets([[0, 0, 60, 60], [0, 100, 300, 300]], [5, 5])
+    """Low-conf bus (5) below 0.75x truck_min_area demotes to car; high-conf small bus kept."""
+    d = _dets([[0, 0, 60, 60], [0, 100, 300, 300], [100, 0, 160, 60]], [5, 5, 5],
+              conf=[0.5, 0.9, 0.9])
     out = reclassify_small_trucks(d, truck_min_area=8000)
-    assert list(out.class_id) == [2, 5], out.class_id
+    assert list(out.class_id) == [2, 5, 5], out.class_id
 
 
 def test_demoted_car_still_suppressed_as_cabin():
@@ -959,20 +962,20 @@ def test_approaching_medium_truck_promotes_after_consecutive_validated_frames():
                      truck_min_area=12000.0)
     t = time.monotonic()
 
-    # Case A: Rain/night glare protection — 4 consecutive TRUCK_CLS frames (<5) stay mobil; 5th promotes
-    zc.update(_dets([[270, 80, 330, 140]], [2], tid=[1]), now=t)
-    ev = zc.update(_dets([[268, 100, 332, 165]], [2], tid=[1]), now=t + 1)
+    # Case A: Rain/night glare protection: non-approaching track resists 4 TRUCK_CLS frames (<5); 5th promotes
+    zc.update(_dets([[270, 200, 330, 320]], [2], tid=[1]), now=t)
+    ev = zc.update(_dets([[270, 215, 330, 335]], [2], tid=[1]), now=t + 1)
     assert len(ev) == 1 and ev[0]["class_name"] == "mobil"
     assert 1 in zc._car_lock_latched
 
     for step in range(4):
-        d = _dets([[250, 150 + step * 20, 350, 260 + step * 20]], [7], conf=[0.85], tid=[1])  # ~11000 px2 (< 1.5x eff)
+        d = _dets([[250, 210, 350, 310]], [7], conf=[0.85], tid=[1])  # 10000 px2 (< 1.4*7200)
         d.data["perspective_truck"] = np.array([True], dtype=bool)
         assert not zc.update(d, now=t + 2 + step)
     assert 1 in zc._car_lock_latched and 1 not in zc._truck_lock_latched
     assert zc.total_by_class["mobil"] == 1
 
-    d5 = _dets([[240, 230, 360, 350]], [7], conf=[0.85], tid=[1])
+    d5 = _dets([[240, 210, 360, 330]], [7], conf=[0.85], tid=[1])
     d5.data["perspective_truck"] = np.array([True], dtype=bool)
     ev5 = zc.update(d5, now=t + 6)
     assert len(ev5) == 1 and ev5[0]["reattributed_from"] == "mobil"
@@ -1781,11 +1784,17 @@ def test_stop_and_go_swarm_jitter_defer_counts_low_conf_rider_once_stable():
     zc.update(_dets([[280, 200, 300, 220]], [3], conf=[0.9], tid=[1]), now=t)
     assert len(zc.update(_dets([[280, 230, 300, 250]], [3], conf=[0.9], tid=[1]), now=t + 0.04)) == 1
 
-    # Low-conf rider tid=2 enters inside dedup_radius=50: deferred on early frames, counts at frame 5.
+    # Low-conf rider tid=2 enters inside dedup_radius=50 while tid=1 keeps riding forward:
+    # deferred on early frames, counts at STABLE_FRAMES (frame 5).
     evs = []
     for k in range(5):
         y = 200 + k * 8
-        evs += zc.update(_dets([[285, y, 305, y + 20]], [3], conf=[0.22], tid=[2]), now=t + 0.10 + k * 0.04)
+        y1 = 260 + k * 30
+        evs += zc.update(
+            _dets([[280, y1, 300, y1 + 20], [285, y, 305, y + 20]], [3, 3],
+                  conf=[0.9, 0.22], tid=[1, 2]),
+            now=t + 0.10 + k * 0.04,
+        )
     assert len(evs) == 1 and evs[0]["track_id"] == 2
     assert zc.total == 2 and zc.suppressed == 0
 
@@ -1847,6 +1856,326 @@ def test_cross_zone_overtake_and_sliding_window_direction_fallback():
         y = 300 - step * 12
         ev3 += zc2.update(_dets([[140, y - 20, 180, y + 20]], [2], tid=[3]), now=t + 2.4 + step * 0.04)
     assert len(ev3) == 1 and ev3[0]["track_id"] == 3
+
+
+def test_overtake_id_switch_no_double_count():
+    """Overtaking vehicle counted in lane_down keeps ghost across zones so ID switch does not double count."""
+    zones = [
+        {"name": "lane_up", "polygon": [[0, 0], [300, 0], [300, 500], [0, 500]], "allowed_directions": ["up"]},
+        {"name": "lane_down", "polygon": [[320, 0], [620, 0], [620, 500], [320, 500]], "allowed_directions": ["down"]},
+    ]
+    zc = ZoneCounter(
+        zones,
+        class_labels={2: "mobil"},
+        motion_mode="stop_and_go",
+        allow_overtake_cross_zone=True,
+        overtake_max_dist_px=150.0,
+        overtake_min_frames=2,
+        min_displacement_px=12.0,
+        dedup_cooldown_sec=0.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = time.monotonic()
+    zc.update(_dets([[230, 100, 270, 140]], [2], tid=[1]), now=t)
+    ev1 = zc.update(_dets([[230, 140, 270, 180]], [2], tid=[1]), now=t + 0.04)
+    assert len(ev1) == 1 and ev1[0]["zone_name"] == "lane_down"
+    assert zc.overtake_count == 1
+    assert 1 in zc._zone_ghost[1]
+
+    # tid=1 disappears for 2 frames, respawns as tid=2 inside lane_up continuing down.
+    zc.update(sv.Detections.empty(), now=t + 0.08)
+    zc.update(sv.Detections.empty(), now=t + 0.12)
+    zc.update(_dets([[235, 165, 275, 205]], [2], tid=[2]), now=t + 0.16)
+    ev2 = zc.update(_dets([[235, 195, 275, 235]], [2], tid=[2]), now=t + 0.20)
+    assert ev2 == []
+    assert zc.total == 1
+    assert zc.ghost_handovers == 1
+
+
+def test_cross_zone_duplicate_box_suppressed():
+    """Duplicate box spawned in an adjacent directional zone overlapping a counted live track is suppressed."""
+    zones = [
+        {"name": "lane_up", "polygon": [[0, 0], [300, 0], [300, 500], [0, 500]], "allowed_directions": ["up"]},
+        {"name": "lane_down", "polygon": [[260, 0], [600, 0], [600, 500], [260, 500]], "allowed_directions": ["down"]},
+    ]
+    zc = ZoneCounter(
+        zones,
+        class_labels={2: "mobil"},
+        motion_mode="stop_and_go",
+        min_displacement_px=12.0,
+        dedup_cooldown_sec=0.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = time.monotonic()
+    # Count tid=1 moving down in lane_down.
+    zc.update(_dets([[280, 100, 360, 180]], [2], tid=[1]), now=t)
+    ev1 = zc.update(_dets([[280, 140, 360, 220]], [2], tid=[1]), now=t + 0.04)
+    assert len(ev1) == 1 and ev1[0]["zone_name"] == "lane_down"
+
+    # Coexisting duplicate tid=2 heavily overlaps tid=1 inside the overlap band.
+    zc.update(_dets([[280, 160, 360, 240], [282, 162, 362, 242]], [2, 2], tid=[1, 2]), now=t + 0.08)
+    ev2 = zc.update(_dets([[280, 180, 360, 260], [282, 182, 362, 262]], [2, 2], tid=[1, 2]), now=t + 0.12)
+    assert ev2 == []
+    assert zc.total == 1
+    assert zc.suppressed >= 1
+
+
+def test_frame2_bbox_jump_does_not_trigger_overtake():
+    """With overtake_min_frames=4, a 2-frame bbox jump inside an opposing zone is rejected."""
+    zones = [
+        {"name": "lane_up", "polygon": [[0, 0], [300, 0], [300, 500], [0, 500]], "allowed_directions": ["up"]},
+        {"name": "lane_down", "polygon": [[320, 0], [620, 0], [620, 500], [320, 500]], "allowed_directions": ["down"]},
+    ]
+    zc = ZoneCounter(
+        zones,
+        class_labels={2: "mobil"},
+        motion_mode="stop_and_go",
+        allow_overtake_cross_zone=True,
+        overtake_max_dist_px=150.0,
+        overtake_min_frames=4,
+        min_displacement_px=12.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = time.monotonic()
+    zc.update(_dets([[230, 100, 270, 140]], [2], tid=[1]), now=t)
+    ev = zc.update(_dets([[230, 145, 270, 185]], [2], tid=[1]), now=t + 0.04)
+    assert ev == []
+    assert zc.total == 0
+    assert zc.overtake_count == 0
+    assert zc.suppressed_direction == 1
+
+    # Once track persists to frame 4 with consistent downward motion, overtake qualifies.
+    zc.update(_dets([[230, 175, 270, 215]], [2], tid=[1]), now=t + 0.08)
+    ev4 = zc.update(_dets([[230, 205, 270, 245]], [2], tid=[1]), now=t + 0.12)
+    assert len(ev4) == 1 and ev4[0]["zone_name"] == "lane_down"
+    assert zc.overtake_count == 1
+
+
+def test_diagonal_zone_directions_enforced():
+    """Diagonal zone direction tokens ('up-right', 'down-left') are enforced without manual allowed_directions."""
+    zones = [
+        {"name": "diag_ur", "direction": "up-right", "polygon": [[0, 0], [400, 0], [400, 400], [0, 400]]},
+        {"name": "diag_dl", "direction": "down-left", "polygon": [[420, 0], [820, 0], [820, 400], [420, 400]]},
+    ]
+    zc = ZoneCounter(
+        zones,
+        class_labels={2: "mobil"},
+        min_displacement_px=12.0,
+        flow_max_angle_deg=35.0,
+        dedup_cooldown_sec=0.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = time.monotonic()
+    # Moving up-right inside diag_ur counts; moving down-left inside diag_ur is rejected.
+    zc.update(_dets([[100, 250, 140, 290]], [2], tid=[1]), now=t)
+    ev_ur = zc.update(_dets([[160, 190, 200, 230]], [2], tid=[1]), now=t + 0.04)
+    assert len(ev_ur) == 1 and ev_ur[0]["zone_name"] == "diag_ur"
+
+    zc.update(_dets([[250, 100, 290, 140]], [2], tid=[2]), now=t + 0.2)
+    ev_bad = zc.update(_dets([[190, 160, 230, 200]], [2], tid=[2]), now=t + 0.24)
+    assert ev_bad == [] and zc.suppressed_direction == 1
+
+    # Moving down-left inside diag_dl counts.
+    zc.update(_dets([[650, 100, 690, 140]], [2], tid=[3]), now=t + 0.4)
+    ev_dl = zc.update(_dets([[590, 160, 630, 200]], [2], tid=[3]), now=t + 0.44)
+    assert len(ev_dl) == 1 and ev_dl[0]["zone_name"] == "diag_dl"
+
+
+def test_far_to_near_truck_and_car_promotion():
+    """Reclassified truck promotes to truk/bus and demoted_car promotes to mobil as tracks approach."""
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [600, 0], [600, 600], [0, 600]], dtype=np.float32))
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 3: "motor", 5: "truk/bus", 7: "truk/bus"},
+                     truck_min_area=12000.0, dedup_cooldown_sec=0.0)
+    t = time.monotonic()
+
+    # Track 1: enters far as reclassified CAR (must NOT poison car lock), then 3 valid approaching truck frames.
+    zc.update(_dets([[260, 60, 340, 130]], [2], conf=[0.6], tid=[1], reclassified=[True]), now=t)
+    ev1 = zc.update(_dets([[255, 85, 345, 160]], [2], conf=[0.6], tid=[1], reclassified=[True]), now=t + 0.04)
+    assert len(ev1) == 1 and ev1[0]["class_name"] == "mobil"
+    assert 1 not in zc._car_lock_latched
+
+    evs_t = []
+    for k, box in enumerate(([240, 130, 360, 240], [230, 170, 370, 300], [220, 210, 380, 360])):
+        d = _dets([box], [7], conf=[0.85], tid=[1])
+        d.data["perspective_truck"] = np.array([True], dtype=bool)
+        evs_t += zc.update(d, now=t + 0.08 + k * 0.04)
+    assert len(evs_t) == 1 and evs_t[0]["reattributed_from"] == "mobil"
+    assert evs_t[0]["class_name"] == "truk/bus"
+    assert zc.reattributed_count == 1
+    assert zc.total_by_class["truk/bus"] == 1 and zc.total_by_class["mobil"] == 0
+
+    # Track 2: starts with 3 demoted_car MOTOR frames (must NOT latch motor inertia), then larger genuine CAR frames.
+    for k in range(3):
+        y = 100 + k * 15
+        zc.update(_dets([[400, y, 440, y + 40]], [3], conf=[0.5], tid=[2], demoted_car=[True]), now=t + 1.0 + k * 0.04)
+    assert not zc._motor_locked(2)
+    evs_c = []
+    for k in range(3):
+        y = 160 + k * 25
+        evs_c += zc.update(_dets([[380, y, 470, y + 80]], [2], conf=[0.9], tid=[2]), now=t + 1.2 + k * 0.04)
+    assert len(evs_c) == 1 and evs_c[0]["reattributed_from"] == "motor"
+    assert evs_c[0]["class_name"] == "mobil"
+    assert zc.total == 2 and zc.reattributed_count == 2
+
+
+def test_post_zone_near_field_reattribution():
+    """Counted vehicle exiting zone into near field (>1.25x area within 30 frames) still reattributes."""
+    zones = [{"name": "mid_zone", "direction": "down", "polygon": [[0, 100], [600, 100], [600, 300], [0, 300]]}]
+    zc = ZoneCounter(zones, class_labels={2: "mobil", 7: "truk/bus"},
+                     truck_min_area=12000.0, dedup_cooldown_sec=0.0)
+    t = time.monotonic()
+
+    zc.update(_dets([[260, 110, 340, 180]], [2], conf=[0.6], tid=[1], reclassified=[True]), now=t)
+    ev1 = zc.update(_dets([[260, 150, 340, 220]], [2], conf=[0.6], tid=[1], reclassified=[True]), now=t + 0.04)
+    assert len(ev1) == 1 and ev1[0]["class_name"] == "mobil"
+    assert 1 not in zc._car_lock_latched
+
+    # Leaves zone downward (y > 300), grows >1.25x counted area (5600 -> 24000), reads TRUCK for 3 frames.
+    evs_re = []
+    for k, box in enumerate(([220, 320, 380, 470], [215, 340, 385, 500], [210, 360, 390, 530])):
+        d = _dets([box], [7], conf=[0.9], tid=[1])
+        d.data["perspective_truck"] = np.array([True], dtype=bool)
+        evs_re += zc.update(d, now=t + 0.08 + k * 0.04)
+    assert len(evs_re) == 1 and evs_re[0]["reattributed_from"] == "mobil"
+    assert evs_re[0]["class_name"] == "truk/bus"
+    assert zc.total == 1 and zc.reattributed_count == 1
+    # Ghost must not be refreshed outside zones.
+    assert zc._zone_ghost[0][1][1] <= 220.0
+
+
+def test_truck_occlusion_extended_ghost_ttl():
+    """Counted car occluded by a truck keeps its ghost alive for occlusion_ghost_ttl_mult * ghost_ttl_frames."""
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [800, 0], [800, 600], [0, 600]], dtype=np.float32))
+    zc = ZoneCounter(
+        [zone],
+        class_labels={2: "mobil", 7: "truk/bus"},
+        ghost_ttl_frames=10,
+        occlusion_ghost_ttl_mult=2.5,
+        min_displacement_px=12.0,
+        dedup_cooldown_sec=0.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = time.monotonic()
+    # Count car tid=1, then overlap with truck tid=10 so tid=1 enters _occluded_by_truck.
+    zc.update(_dets([[200, 200, 280, 280]], [2], tid=[1]), now=t)
+    ev1 = zc.update(_dets([[200, 220, 280, 300]], [2], tid=[1]), now=t + 0.04)
+    assert len(ev1) == 1 and zc.total == 1
+    zc.update(_dets([[200, 225, 280, 305], [180, 180, 340, 340]], [2, 7], tid=[1, 10]), now=t + 0.08)
+    assert 1 in zc._occluded_by_truck
+
+    # 20 frames missing (> base TTL 10, <= extended TTL 25).
+    for k in range(20):
+        zc.update(sv.Detections.empty(), now=t + 0.12 + k * 0.04)
+    assert 1 in zc._zone_ghost[0]
+
+    # Respawn as tid=2 near tid=1's ghost -> handover, no double count.
+    zc.update(_dets([[205, 230, 285, 310]], [2], tid=[2]), now=t + 0.96)
+    ev2 = zc.update(_dets([[205, 250, 285, 330]], [2], tid=[2]), now=t + 1.00)
+    assert ev2 == []
+    assert zc.total == 1
+    assert zc.ghost_handovers == 1
+
+
+def test_rtsp_stall_time_based_ghost_handover_py():
+    """Time-projected ghost handover suppresses post-stall ID splits when frame_idx only jumps by 1."""
+    zones = [{"name": "Bumiayu", "polygon": [[0, 0], [1000, 0], [1000, 700], [0, 700]], "allowed_directions": ["up-right"]}]
+    zc = ZoneCounter(
+        zones,
+        class_labels={3: "motor"},
+        motion_mode="stop_and_go",
+        min_displacement_px=12.0,
+        dedup_cooldown_sec=0.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = 1000.0
+    for f in range(5):
+        x = 100.0 + f * 10.0
+        y = 500.0 - f * 8.0
+        zc.update(_dets([[x, y, x + 60.0, y + 70.0]], [3], conf=[0.85], tid=[1]), now=t + f * 0.04)
+    assert zc.total == 1
+
+    # 0.80s stall -> tid=1 splits to tid=2 ~200px ahead, first recovery frame frozen.
+    zc.update(_dets([[335.0, 315.0, 385.0, 375.0]], [3], conf=[0.85], tid=[2]), now=t + 0.96, freeze=True)
+    for k in range(1, 4):
+        x = 335.0 + k * 10.0
+        y = 315.0 - k * 8.0
+        zc.update(_dets([[x, y, x + 50.0, y + 60.0]], [3], conf=[0.85], tid=[2]), now=t + 0.96 + k * 0.04)
+    assert zc.total == 1
+    assert zc.ghost_handovers >= 1
+
+
+def test_comoving_vertical_motor_split_suppressed_py():
+    """Co-moving stacked motorcycle+rider box is suppressed as duplicate live overlap."""
+    zones = [{"name": "Bumiayu", "polygon": [[0, 0], [1000, 0], [1000, 700], [0, 700]], "allowed_directions": ["up-right"]}]
+    zc = ZoneCounter(
+        zones,
+        class_labels={3: "motor"},
+        motion_mode="stop_and_go",
+        min_displacement_px=12.0,
+        dedup_cooldown_sec=0.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = 2000.0
+    for f in range(4):
+        x = 200.0 + f * 12.0
+        y = 400.0 - f * 8.0
+        zc.update(_dets([[x, y, x + 75.0, y + 75.0]], [3], conf=[0.85], tid=[1]), now=t + f * 0.04)
+    assert zc.total == 1
+
+    for f in range(4, 8):
+        x = 200.0 + f * 12.0
+        y = 400.0 - f * 8.0
+        zc.update(
+            _dets(
+                [[x, y, x + 75.0, y + 75.0], [x + 12.0, y - 30.0, x + 60.0, y + 20.0]],
+                [3, 3],
+                conf=[0.85, 0.60],
+                tid=[1, 2],
+            ),
+            now=t + f * 0.04,
+        )
+    assert zc.total == 1
+
+
+def test_comoving_box_truck_cab_split_suppressed_py():
+    """Co-moving small cab attached to a counted large box-truck/car is suppressed."""
+    zones = [{"name": "Bumiayu", "polygon": [[0, 0], [1000, 0], [1000, 700], [0, 700]], "allowed_directions": ["up-right"]}]
+    zc = ZoneCounter(
+        zones,
+        class_labels={2: "mobil"},
+        motion_mode="stop_and_go",
+        min_displacement_px=12.0,
+        dedup_cooldown_sec=0.0,
+        scale_far=1.0,
+        scale_near=1.0,
+    )
+    t = 3000.0
+    for f in range(4):
+        x = 100.0 + f * 12.0
+        y = 300.0 - f * 6.0
+        zc.update(_dets([[x, y, x + 350.0, y + 350.0]], [2], conf=[0.90], tid=[1]), now=t + f * 0.04)
+    assert zc.total == 1
+
+    for f in range(4, 8):
+        x = 100.0 + f * 12.0
+        y = 300.0 - f * 6.0
+        zc.update(
+            _dets(
+                [[x, y, x + 350.0, y + 350.0], [x + 300.0, y + 180.0, x + 420.0, y + 300.0]],
+                [2, 2],
+                conf=[0.90, 0.85],
+                tid=[1, 2],
+            ),
+            now=t + f * 0.04,
+        )
+    assert zc.total == 1
 
 
 if __name__ == "__main__":

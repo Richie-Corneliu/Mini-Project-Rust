@@ -12,7 +12,10 @@ use crate::config::{
     CanonicalZone, DetectorConfig, RawNode, Settings, expand_source, load_nodes, normalize_zones,
     save_zones_entry,
 };
-use crate::detector::{PreparedInput, RtdetrDetector, postprocess_raw_with_car_min, prepare_input_into};
+use crate::detector::{
+    PreparedInput, RtdetrDetector, SceneLightingState, build_night_tonemap_lut,
+    filter_night_glare, postprocess_raw_with_car_min, prepare_input_into_with_lut,
+};
 use crate::renderer::{RenderExtras, render_and_encode_jpeg_with_extras};
 use crate::state::{AppState, StopSignal, WorkerControlEvent};
 use crate::stats::{
@@ -685,8 +688,16 @@ async fn run_node_worker(
     zc_cfg.move_step_px = settings.counter.move_step_px;
     zc_cfg.stationary_lock_iou = settings.counter.stationary_lock_iou;
     zc_cfg.stationary_lock_clear_frames = settings.counter.stationary_lock_clear_frames;
-    zc_cfg.allow_overtake_cross_zone = settings.counter.allow_overtake_cross_zone;
-    zc_cfg.overtake_max_dist_px = settings.counter.overtake_max_dist_px;
+    zc_cfg.allow_overtake_cross_zone = node
+        .allow_overtake_cross_zone
+        .unwrap_or(settings.counter.allow_overtake_cross_zone);
+    zc_cfg.overtake_max_dist_px = node
+        .overtake_max_dist_px
+        .or(settings.counter.overtake_max_dist_px);
+    zc_cfg.overtake_min_frames = settings.counter.overtake_min_frames;
+    zc_cfg.overtake_max_angle_deg = settings.counter.overtake_max_angle_deg;
+    zc_cfg.overtake_min_disp_mult = settings.counter.overtake_min_disp_mult;
+    zc_cfg.occlusion_ghost_ttl_mult = settings.counter.occlusion_ghost_ttl_mult;
     zc_cfg.cabin_rel_speed_px = settings.counter.cabin_rel_speed_px;
     if let Some(tma) = node.truck_min_area {
         zc_cfg.truck_min_area = tma;
@@ -747,6 +758,20 @@ async fn run_node_worker(
     let mut recorder: Option<Recorder> = None;
     let mut last_frame_dims = (1280u32, 720u32);
     let mut counted_buckets: HashMap<i64, (String, String)> = HashMap::new();
+    let mut lighting = SceneLightingState::new(
+        &det_cfg.night_mode,
+        det_cfg.night_luma_enter,
+        det_cfg.night_luma_exit,
+    );
+    let tonemap_lut: Option<Arc<[f32; 256]>> = if det_cfg.night_tone_map {
+        Some(Arc::new(build_night_tonemap_lut()))
+    } else {
+        None
+    };
+    let mut glare_dropped_total: u64 = 0;
+    let mut last_captured_at: Option<Instant> = None;
+    let mut freeze_grace_frames: u8 = 0;
+    let gap_thresh_sec = settings.stream.gap_thresh_sec.max(0.1);
 
     loop {
         if node_stop.is_cancelled() {
@@ -762,6 +787,9 @@ async fn run_node_worker(
                 base_mobil = 0;
                 base_truk = 0;
                 base_by_direction.clear();
+                glare_dropped_total = 0;
+                last_captured_at = None;
+                freeze_grace_frames = 0;
             } else if cmd.as_str() == Some("diagnostics") {
                 show_diagnostics = !show_diagnostics;
                 let mut map = state.inner.nodes_state.write().await;
@@ -831,11 +859,21 @@ async fn run_node_worker(
             0.85 * fps_ema + 0.15 * inst_fps
         };
 
+        let dt_sec = last_captured_at
+            .map(|prev| pkt.captured_at.saturating_duration_since(prev).as_secs_f64())
+            .unwrap_or(1.0 / 25.0);
+        last_captured_at = Some(pkt.captured_at);
+
+        let is_night = lighting.update(&pkt.rgb, pkt.width, pkt.height);
+        let scene_luma = lighting.ema_luma;
+        tracker.set_night_mode(is_night, det_cfg.night_conf_boost);
+
         let coord_clone = coordinator.clone();
         let zones_clone = Arc::clone(&current_zones);
         let det_cfg_clone = Arc::clone(&det_cfg);
         let in_name = Arc::clone(&input_name);
         let rgb_for_infer = pkt.rgb.clone();
+        let lut_for_infer = if is_night { tonemap_lut.clone() } else { None };
         let w = pkt.width;
         let h = pkt.height;
         let tma = node.truck_min_area;
@@ -844,9 +882,20 @@ async fn run_node_worker(
         let sn = node.scale_near;
         let tmhr = node.truck_min_height_ratio;
 
-        let dets = tokio::task::spawn_blocking(move || {
+        let mut dets = tokio::task::spawn_blocking(move || {
             let buf = coord_clone.take_buf();
-            let prep = prepare_input_into(&rgb_for_infer, w, h, imgsz, &in_name, input_is_f16, buf).ok()?;
+            let lut_ref = lut_for_infer.as_deref();
+            let prep = prepare_input_into_with_lut(
+                &rgb_for_infer,
+                w,
+                h,
+                imgsz,
+                &in_name,
+                input_is_f16,
+                lut_ref,
+                buf,
+            )
+            .ok()?;
             let (raw_f32, shape) = coord_clone.infer_blocking(prep).ok()?;
             Some(postprocess_raw_with_car_min(
                 &det_cfg_clone,
@@ -867,7 +916,22 @@ async fn run_node_worker(
         .flatten()
         .unwrap_or_default();
 
-        let tracked = tracker.update(&dets);
+        if is_night && det_cfg.night_glare_filter {
+            let (filtered, dropped) = filter_night_glare(dets, &pkt.rgb, w, h, &counter.zones);
+            glare_dropped_total += dropped;
+            dets = filtered;
+        }
+
+        let gap_freeze = dt_sec > gap_thresh_sec;
+        if gap_freeze {
+            freeze_grace_frames = 1;
+        }
+        let is_freeze = gap_freeze || freeze_grace_frames > 0;
+        if !gap_freeze {
+            freeze_grace_frames = freeze_grace_frames.saturating_sub(1);
+        }
+
+        let tracked = tracker.update_with_dt(&dets, dt_sec);
         if node_stop.is_cancelled() {
             break;
         }
@@ -875,7 +939,7 @@ async fn run_node_worker(
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        let events = counter.update(&tracked, now_sec, false);
+        let events = counter.update(&tracked, now_sec, is_freeze);
         let cc = counter.class_counts();
         let tot_motor = base_motor + cc.motor;
         let tot_mobil = base_mobil + cc.mobil;
@@ -1034,6 +1098,11 @@ async fn run_node_worker(
                 trails: trail_snap,
                 show_diagnostics,
                 show_zone_labels: true,
+                is_night,
+                scene_luma,
+                glare_dropped: glare_dropped_total,
+                reattributed_count: counter.reattributed_count,
+                overtake_count: counter.overtake_count,
             };
             let st_render = state.clone();
             let nid_render = node_id.clone();

@@ -4,7 +4,7 @@ stream:
   max_retries: null
   backoff_sec: 2.0
   queue_size: 3
-  gap_thresh_sec: 0.5
+  gap_thresh_sec: 0.35
 zones:
 - name: underpass
   polygon:
@@ -37,12 +37,18 @@ detector:
   scale_far: 0.42
   scale_near: 1.95
   show_dims: true
+  night_mode: auto
+  night_luma_enter: 65.0
+  night_luma_exit: 85.0
+  night_conf_boost: 0.08
+  night_glare_filter: true
+  night_tone_map: false
   tracker_config:
     lost_track_buffer: 90
     track_activation_threshold: 0.2
     minimum_consecutive_frames: 1
     minimum_iou_threshold_first_assoc: 0.25
-    minimum_iou_threshold_second_assoc: 0.75
+    minimum_iou_threshold_second_assoc: 0.40
 counter:
   dedup_cooldown_sec: 4.0
   dedup_radius_px: 10
@@ -71,6 +77,11 @@ counter:
   stationary_lock_iou: 0.5
   stationary_lock_clear_frames: 15
   allow_overtake_cross_zone: true
+  overtake_max_dist_px: 120.0
+  overtake_min_frames: 4
+  overtake_max_angle_deg: 45.0
+  overtake_min_disp_mult: 2.0
+  occlusion_ghost_ttl_mult: 2.5
   cabin_rel_speed_px: 3.0
 ui:
   show_diagnostics: false   # or ATCS_DIAGNOSTICS=1 to flip on without editing config

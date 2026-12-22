@@ -179,13 +179,24 @@ impl VideoStreamer {
                     // CPU decoding + default probe avoids HEVC mid-GOP `PPS id out of range` hangs seen with d3d11va/nobuffer.
                     cmd.args(["-hide_banner", "-loglevel", "error"]);
                     if is_rtsp {
-                        cmd.args(["-rtsp_transport", "tcp", "-timeout", "8000000"]);
+                        cmd.args([
+                            "-rtsp_transport",
+                            "tcp",
+                            "-timeout",
+                            "8000000",
+                            "-fflags",
+                            "+discardcorrupt",
+                            "-err_detect",
+                            "ignore_err",
+                            "-max_delay",
+                            "500000",
+                        ]);
                     } else if is_local_file {
                         cmd.args(["-stream_loop", "-1", "-re"]);
+                    } else {
+                        cmd.args(["-flags", "low_delay"]);
                     }
                     cmd.args([
-                        "-flags",
-                        "low_delay",
                         "-i",
                         &source,
                         "-fps_mode",

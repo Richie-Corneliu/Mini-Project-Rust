@@ -162,7 +162,7 @@ nodes:
   source: rtsp://{user_pekuncen}:{pass_pekuncen}@192.100.24.251:8554/streaming/channels/101/
   truck_min_area: 82000.0
   car_min_area: 18000.0
-  scale_far: 0.35
+  scale_far: 0.22
   scale_near: 2.35
   truck_min_height_ratio: 0.14
   motion_mode: stop_and_go
@@ -172,18 +172,18 @@ nodes:
     id: zone_1
     name: Arah Bumiayu
     polygon:
-    - - 5
-      - 714
-    - - 9
-      - 461
-    - - 285
-      - 351
-    - - 664
-      - 238
-    - - 866
-      - 318
-    - - 272
-      - 714
+    - - 45
+      - 650
+    - - 45
+      - 555
+    - - 335
+      - 415
+    - - 690
+      - 275
+    - - 840
+      - 322
+    - - 350
+      - 650
   - color: '#38bdf8'
     direction: down-left
     id: zone_2

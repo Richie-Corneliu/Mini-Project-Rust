@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::io::Read;
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -9,9 +10,11 @@ use clap::Parser;
 
 use atcs_rs::config::{detect_project_root, load_nodes, load_settings, normalize_zones};
 use atcs_rs::detector::{
-    CAR_CLS, MOTOR_CLS, RtdetrDetector, box_ioa, box_iou, postprocess_raw, prepare_input_into,
+    CAR_CLS, MIN_PERSPECTIVE_SPAN_PX, MOTOR_CLS, RtdetrDetector, SceneLightingState, box_ioa,
+    box_iou, build_night_tonemap_lut, extract_polygon_y_bounds, filter_night_glare,
+    perspective_scale_for_y, postprocess_raw_with_car_min, prepare_input_into_with_lut,
 };
-use atcs_rs::renderer::render_and_encode_jpeg_with_labels;
+use atcs_rs::renderer::{RenderExtras, render_and_encode_jpeg_with_extras};
 use atcs_rs::streamer::{find_ffmpeg, find_ffprobe};
 use atcs_rs::tracker::{CBIoUTracker, TrackerConfig};
 use atcs_rs::zone_counter::{ZoneCounter, ZoneCounterConfig};
@@ -35,6 +38,8 @@ struct Cli {
     root: Option<PathBuf>,
     #[arg(long, default_value_t = 1)]
     batch: usize,
+    #[arg(long)]
+    calibrate_dump: Option<PathBuf>,
 }
 
 fn probe_video_dims(ffprobe: Option<&Path>, video: &Path) -> (u32, u32) {
@@ -130,8 +135,16 @@ fn main() -> Result<()> {
         move_step_px: settings.counter.move_step_px,
         stationary_lock_iou: settings.counter.stationary_lock_iou,
         stationary_lock_clear_frames: settings.counter.stationary_lock_clear_frames,
-        allow_overtake_cross_zone: settings.counter.allow_overtake_cross_zone,
-        overtake_max_dist_px: settings.counter.overtake_max_dist_px,
+        allow_overtake_cross_zone: node
+            .allow_overtake_cross_zone
+            .unwrap_or(settings.counter.allow_overtake_cross_zone),
+        overtake_max_dist_px: node
+            .overtake_max_dist_px
+            .or(settings.counter.overtake_max_dist_px),
+        overtake_min_frames: settings.counter.overtake_min_frames,
+        overtake_max_angle_deg: settings.counter.overtake_max_angle_deg,
+        overtake_min_disp_mult: settings.counter.overtake_min_disp_mult,
+        occlusion_ghost_ttl_mult: settings.counter.occlusion_ghost_ttl_mult,
         cabin_rel_speed_px: settings.counter.cabin_rel_speed_px,
         ..Default::default()
     };
@@ -188,10 +201,90 @@ fn main() -> Result<()> {
     let input_name = det.input_name().to_string();
     let input_is_f16 = det.input_is_f16();
     let tma = node.truck_min_area;
+    let cma = node.car_min_area;
     let sf = node.scale_far;
     let sn = node.scale_near;
     let tmhr = node.truck_min_height_ratio;
+    let base_car_min = cma.unwrap_or(det_cfg.car_min_area);
+    let (y_far, y_near) = extract_polygon_y_bounds(&zones);
+    let y_mid = match (y_far, y_near) {
+        (Some(f), Some(n)) => Some(0.5 * (f + n)),
+        _ => None,
+    };
+    let persp_active = det_cfg.perspective_scaling
+        && y_far.is_some()
+        && y_near.is_some()
+        && (y_near.unwrap() - y_far.unwrap()) >= MIN_PERSPECTIVE_SPAN_PX;
+    let eff_sf = sf.unwrap_or(det_cfg.scale_far);
+    let eff_sn = sn.unwrap_or(det_cfg.scale_near);
+    let mut cal_writer = if let Some(ref csv_path) = cli.calibrate_dump {
+        if let Some(parent) = csv_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut wtr = BufWriter::new(File::create(csv_path)?);
+        writeln!(
+            wtr,
+            "frame,tid,raw_cls,eff_cls,conf,y2,w,h,area,demoted_car,reclassified,eff_car_area,eff_truck_area,eff_truck_h"
+        )?;
+        Some(wtr)
+    } else {
+        None
+    };
+
+    let mut lighting = SceneLightingState::new(
+        &det_cfg.night_mode,
+        det_cfg.night_luma_enter,
+        det_cfg.night_luma_exit,
+    );
+    let tonemap_lut = if det_cfg.night_tone_map {
+        Some(build_night_tonemap_lut())
+    } else {
+        None
+    };
+    let mut glare_dropped_total: u64 = 0;
+    let mut night_frames: u64 = 0;
     let dump_every = cli.dump_every.max(1);
+    let write_cal_rows = |wtr: &mut BufWriter<File>,
+                          frame_idx: usize,
+                          tracked: &[atcs_rs::tracker::TrackedDetection]|
+     -> Result<()> {
+        for td in tracked {
+            if td.tracker_id < 0 {
+                continue;
+            }
+            let d = &td.det;
+            let bw = (d.xyxy[2] - d.xyxy[0]).max(0.0);
+            let bh = (d.xyxy[3] - d.xyxy[1]).max(0.0);
+            let area = bw * bh;
+            let y2 = d.xyxy[3] as f64;
+            let scale = if persp_active {
+                perspective_scale_for_y(y2, y_far, y_mid, y_near, eff_sf, eff_sn, true)
+            } else {
+                1.0
+            };
+            let eff_car_area = base_car_min * scale;
+            writeln!(
+                wtr,
+                "{frame_idx},{},{},{},{:.4},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2}",
+                td.tracker_id,
+                d.raw_class_id,
+                d.class_id,
+                d.confidence,
+                y2,
+                bw,
+                bh,
+                area,
+                d.demoted_car as u8,
+                d.reclassified as u8,
+                eff_car_area,
+                d.effective_truck_min_area,
+                d.effective_truck_min_height
+            )?;
+        }
+        Ok(())
+    };
 
     let mut frames: usize = 0;
     let mut unconfirmed_low_dets: u64 = 0;
@@ -211,6 +304,58 @@ fn main() -> Result<()> {
     if batch_sz > 1 {
         let mut batch_preps: Vec<atcs_rs::detector::PreparedInput> = Vec::with_capacity(batch_sz);
         let mut batch_pool: Vec<Vec<f32>> = (0..batch_sz).map(|_| Vec::new()).collect();
+        let mut batch_night: Vec<bool> = Vec::with_capacity(batch_sz);
+        let mut batch_frames: Vec<Vec<u8>> = Vec::with_capacity(batch_sz);
+        let flush_batch = |det: &mut RtdetrDetector,
+                           tracker: &mut CBIoUTracker,
+                           counter: &mut ZoneCounter,
+                           cal_writer: &mut Option<BufWriter<File>>,
+                           batch_preps: &mut Vec<atcs_rs::detector::PreparedInput>,
+                           batch_pool: &mut Vec<Vec<f32>>,
+                           batch_night: &mut Vec<bool>,
+                           batch_frames: &mut Vec<Vec<u8>>,
+                           total_ort_ms: &mut f64,
+                           total_post_ms: &mut f64,
+                           total_track_ms: &mut f64,
+                           total_count_ms: &mut f64,
+                           glare_dropped_total: &mut u64,
+                           base_frame: usize|
+         -> Result<()> {
+            let t_ort = Instant::now();
+            let outs = det.run_batch_raw_slice(batch_preps)?;
+            *total_ort_ms += t_ort.elapsed().as_secs_f64() * 1000.0;
+            for p in batch_preps.drain(..) {
+                batch_pool.push(p.nchw_f32);
+            }
+            for (bi, (raw_f32, shape)) in outs.into_iter().enumerate() {
+                let frame_idx = base_frame + bi + 1;
+                let is_n = batch_night[bi];
+                let t_post = Instant::now();
+                let mut dets = postprocess_raw_with_car_min(
+                    &det_cfg, &raw_f32, &shape, w, h, &zones, tma, cma, sf, sn, tmhr,
+                );
+                if is_n && det_cfg.night_glare_filter && !batch_frames[bi].is_empty() {
+                    let (f, d) = filter_night_glare(dets, &batch_frames[bi], w, h, &counter.zones);
+                    *glare_dropped_total += d;
+                    dets = f;
+                }
+                *total_post_ms += t_post.elapsed().as_secs_f64() * 1000.0;
+                tracker.set_night_mode(is_n, det_cfg.night_conf_boost);
+                let t_trk = Instant::now();
+                let tracked = tracker.update_with_dt(&dets, 1.0 / 25.0);
+                *total_track_ms += t_trk.elapsed().as_secs_f64() * 1000.0;
+                if let Some(wtr) = cal_writer.as_mut() {
+                    write_cal_rows(wtr, frame_idx, &tracked)?;
+                }
+                let t_cnt = Instant::now();
+                let _ = counter.update(&tracked, (frame_idx as f64) / 25.0, false);
+                *total_count_ms += t_cnt.elapsed().as_secs_f64() * 1000.0;
+            }
+            batch_night.clear();
+            batch_frames.clear();
+            Ok(())
+        };
+        let mut batch_start_frame = 0usize;
         while !cli.max_frames.is_some_and(|m| frames >= m) {
             let t_read = Instant::now();
             if let Err(e) = stdout.read_exact(&mut frame_buf) {
@@ -220,41 +365,71 @@ fn main() -> Result<()> {
                 return Err(e.into());
             }
             total_read_ms += t_read.elapsed().as_secs_f64() * 1000.0;
+            if batch_preps.is_empty() {
+                batch_start_frame = frames;
+            }
             frames += 1;
+            let is_night = lighting.update(&frame_buf, w, h);
+            if is_night {
+                night_frames += 1;
+            }
             let buf = batch_pool.pop().unwrap_or_default();
             let t_prep = Instant::now();
-            let prep = prepare_input_into(&frame_buf, w, h, imgsz, &input_name, input_is_f16, buf)?;
+            let lut_ref = if is_night { tonemap_lut.as_ref() } else { None };
+            let prep = prepare_input_into_with_lut(
+                &frame_buf,
+                w,
+                h,
+                imgsz,
+                &input_name,
+                input_is_f16,
+                lut_ref,
+                buf,
+            )?;
             total_prep_ms += t_prep.elapsed().as_secs_f64() * 1000.0;
             batch_preps.push(prep);
+            batch_night.push(is_night);
+            batch_frames.push(if is_night && det_cfg.night_glare_filter {
+                frame_buf.clone()
+            } else {
+                Vec::new()
+            });
             if batch_preps.len() == batch_sz {
-                let t_ort = Instant::now();
-                let outs = det.run_batch_raw_slice(&batch_preps)?;
-                total_ort_ms += t_ort.elapsed().as_secs_f64() * 1000.0;
-                for p in batch_preps.drain(..) {
-                    batch_pool.push(p.nchw_f32);
-                }
-                for (raw_f32, shape) in outs {
-                    let t_post = Instant::now();
-                    let dets = postprocess_raw(&det_cfg, &raw_f32, &shape, w, h, &zones, tma, sf, sn, tmhr);
-                    total_post_ms += t_post.elapsed().as_secs_f64() * 1000.0;
-                    let t_trk = Instant::now();
-                    let tracked = tracker.update(&dets);
-                    total_track_ms += t_trk.elapsed().as_secs_f64() * 1000.0;
-                    let t_cnt = Instant::now();
-                    let _ = counter.update(&tracked, (frames as f64) / 25.0, false);
-                    total_count_ms += t_cnt.elapsed().as_secs_f64() * 1000.0;
-                }
+                flush_batch(
+                    &mut det,
+                    &mut tracker,
+                    &mut counter,
+                    &mut cal_writer,
+                    &mut batch_preps,
+                    &mut batch_pool,
+                    &mut batch_night,
+                    &mut batch_frames,
+                    &mut total_ort_ms,
+                    &mut total_post_ms,
+                    &mut total_track_ms,
+                    &mut total_count_ms,
+                    &mut glare_dropped_total,
+                    batch_start_frame,
+                )?;
             }
         }
         if !batch_preps.is_empty() {
-            let t_ort = Instant::now();
-            let outs = det.run_batch_raw_slice(&batch_preps)?;
-            total_ort_ms += t_ort.elapsed().as_secs_f64() * 1000.0;
-            for (raw_f32, shape) in outs {
-                let dets = postprocess_raw(&det_cfg, &raw_f32, &shape, w, h, &zones, tma, sf, sn, tmhr);
-                let tracked = tracker.update(&dets);
-                let _ = counter.update(&tracked, (frames as f64) / 25.0, false);
-            }
+            flush_batch(
+                &mut det,
+                &mut tracker,
+                &mut counter,
+                &mut cal_writer,
+                &mut batch_preps,
+                &mut batch_pool,
+                &mut batch_night,
+                &mut batch_frames,
+                &mut total_ort_ms,
+                &mut total_post_ms,
+                &mut total_track_ms,
+                &mut total_count_ms,
+                &mut glare_dropped_total,
+                batch_start_frame,
+            )?;
         }
         stopped_early = cli.max_frames.is_some_and(|m| frames >= m);
         total_infer_ms = total_prep_ms + total_ort_ms + total_post_ms;
@@ -274,9 +449,25 @@ fn main() -> Result<()> {
         total_read_ms += t_read.elapsed().as_secs_f64() * 1000.0;
         frames += 1;
 
+        let is_night = lighting.update(&frame_buf, w, h);
+        if is_night {
+            night_frames += 1;
+        }
+        tracker.set_night_mode(is_night, det_cfg.night_conf_boost);
+
         let t_inf = Instant::now();
         let t_prep = Instant::now();
-        let prep = prepare_input_into(&frame_buf, w, h, imgsz, &input_name, input_is_f16, prep_buf)?;
+        let lut_ref = if is_night { tonemap_lut.as_ref() } else { None };
+        let prep = prepare_input_into_with_lut(
+            &frame_buf,
+            w,
+            h,
+            imgsz,
+            &input_name,
+            input_is_f16,
+            lut_ref,
+            prep_buf,
+        )?;
         total_prep_ms += t_prep.elapsed().as_secs_f64() * 1000.0;
 
         let t_ort = Instant::now();
@@ -285,7 +476,7 @@ fn main() -> Result<()> {
         prep_buf = prep.nchw_f32;
 
         let t_post = Instant::now();
-        let dets = postprocess_raw(
+        let mut dets = postprocess_raw_with_car_min(
             &det_cfg,
             &raw_f32,
             &shape,
@@ -293,16 +484,25 @@ fn main() -> Result<()> {
             h,
             &zones,
             tma,
+            cma,
             sf,
             sn,
             tmhr,
         );
+        if is_night && det_cfg.night_glare_filter {
+            let (filtered, dropped) = filter_night_glare(dets, &frame_buf, w, h, &counter.zones);
+            glare_dropped_total += dropped;
+            dets = filtered;
+        }
         total_post_ms += t_post.elapsed().as_secs_f64() * 1000.0;
         total_infer_ms += t_inf.elapsed().as_secs_f64() * 1000.0;
 
         let t_trk = Instant::now();
-        let tracked = tracker.update(&dets);
+        let tracked = tracker.update_with_dt(&dets, 1.0 / 25.0);
         total_track_ms += t_trk.elapsed().as_secs_f64() * 1000.0;
+        if let Some(ref mut wtr) = cal_writer {
+            write_cal_rows(wtr, frames, &tracked)?;
+        }
         for td in &tracked {
             if td.tracker_id < 0 {
                 unconfirmed_low_dets += 1;
@@ -357,7 +557,17 @@ fn main() -> Result<()> {
             }
             let cc = counter.class_counts();
             let elapsed = t_start.elapsed().as_secs_f64().max(1e-6);
-            if let Some(jpg) = render_and_encode_jpeg_with_labels(
+            let extras = RenderExtras {
+                show_diagnostics: true,
+                show_zone_labels: true,
+                is_night,
+                scene_luma: lighting.ema_luma,
+                glare_dropped: glare_dropped_total,
+                reattributed_count: counter.reattributed_count,
+                overtake_count: counter.overtake_count,
+                ..Default::default()
+            };
+            if let Some(jpg) = render_and_encode_jpeg_with_extras(
                 &frame_buf,
                 w,
                 h,
@@ -368,6 +578,7 @@ fn main() -> Result<()> {
                 &cc,
                 (frames as f64) / elapsed,
                 counter.occupancy,
+                &extras,
             ) {
                 let out_path = dir.join(format!("frame_{frames:06}.jpg"));
                 std::fs::write(out_path, jpg)?;
@@ -382,6 +593,9 @@ fn main() -> Result<()> {
         let _ = child.kill();
     }
     let _ = child.wait();
+    if let Some(mut wtr) = cal_writer {
+        wtr.flush()?;
+    }
     let elapsed = t_start.elapsed().as_secs_f64().max(1e-6);
     let cc = counter.class_counts();
     let denom = frames.max(1) as f64;
@@ -403,6 +617,11 @@ fn main() -> Result<()> {
         "suppressed_live_overlap": counter.suppressed_live_overlap,
         "suppressed_direction": counter.suppressed_direction,
         "ghost_handovers": counter.ghost_handovers,
+        "reattributed_count": counter.reattributed_count,
+        "overtake_count": counter.overtake_count,
+        "glare_dropped": glare_dropped_total,
+        "night_frames": night_frames,
+        "final_luma": lighting.ema_luma,
         "avg_infer_ms": avg_infer_ms,
         "avg_read_ms": total_read_ms / denom,
         "avg_prep_ms": total_prep_ms / denom,

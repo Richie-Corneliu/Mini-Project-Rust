@@ -128,7 +128,13 @@ def _build_detector(cfg, polygons=None):
                     y_ref_near=dc.get("y_ref_near"),
                     scale_far=dc.get("scale_far", 0.42),
                     scale_near=dc.get("scale_near", 1.95),
-                    polygons=polygons)
+                    polygons=polygons,
+                    night_mode=dc.get("night_mode", "auto"),
+                    night_luma_enter=dc.get("night_luma_enter", 65.0),
+                    night_luma_exit=dc.get("night_luma_exit", 85.0),
+                    night_conf_boost=dc.get("night_conf_boost", 0.08),
+                    night_glare_filter=dc.get("night_glare_filter", True),
+                    night_tone_map=dc.get("night_tone_map", False))
 
 
 _COUNTER_MOTION_KEYS = (
@@ -144,6 +150,10 @@ _COUNTER_MOTION_KEYS = (
     "stationary_lock_clear_frames",
     "allow_overtake_cross_zone",
     "overtake_max_dist_px",
+    "overtake_min_frames",
+    "overtake_max_angle_deg",
+    "overtake_min_disp_mult",
+    "occlusion_ghost_ttl_mult",
     "cabin_rel_speed_px",
 )
 
@@ -415,6 +425,15 @@ class ConfigHotReloader:
             conf_val = dc.get("conf_threshold", dc.get("conf"))
             if conf_val is not None:
                 self.det.conf = float(conf_val)
+            if hasattr(self.det, "update_night_config"):
+                self.det.update_night_config(
+                    night_mode=dc.get("night_mode"),
+                    night_luma_enter=dc.get("night_luma_enter"),
+                    night_luma_exit=dc.get("night_luma_exit"),
+                    night_conf_boost=dc.get("night_conf_boost"),
+                    night_glare_filter=dc.get("night_glare_filter"),
+                    night_tone_map=dc.get("night_tone_map"),
+                )
 
         if self.gpu_lock is not None:
             with self.gpu_lock:
@@ -961,7 +980,7 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
                 overrides = det_overrides.copy() if det_overrides else {}
                 fh = (int(frame.shape[0])
                       if hasattr(frame, "shape") and len(frame.shape) >= 2 else None)
-                raw_dets = det.postprocess(pred_dets, frame_height=fh, **overrides)
+                raw_dets = det.postprocess(pred_dets, frame_height=fh, frame=frame, **overrides)
                 t_infer = t_gpu + max(0.0, time.perf_counter() - t_post_start)
             elif hasattr(det, "predict_raw") and hasattr(det, "postprocess"):
                 t_qwait = 0.0
@@ -970,7 +989,7 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
                     overrides = dict(det_overrides) if det_overrides else {}
                 fh = (int(frame.shape[0])
                       if hasattr(frame, "shape") and len(frame.shape) >= 2 else None)
-                raw_dets = det.postprocess(pred_dets, frame_height=fh, **overrides)
+                raw_dets = det.postprocess(pred_dets, frame_height=fh, frame=frame, **overrides)
                 t_infer = time.perf_counter() - t
             else:
                 t_qwait = 0.0

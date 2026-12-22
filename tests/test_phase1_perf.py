@@ -56,7 +56,7 @@ def test_detector_predict_raw_and_postprocess_match_detect(monkeypatch):
                 [102.0, 202.0, 218.0, 318.0],  # area=13456, cls=2 (car) -> suppressed by NMS
                 [400.0, 300.0, 440.0, 340.0],  # area=1600 < car_min_area=3000 -> demoted to motor
             ],
-            conf=[0.90, 0.85, 0.80, 0.90],
+            conf=[0.90, 0.85, 0.80, 0.60],
             cls_id=[2, 7, 2, 2],
         )
     }

@@ -1,4 +1,4 @@
-use crate::detector::{Detection, MOTOR_CLS, box_ioa, box_iou};
+use crate::detector::{Detection, MOTOR_CLS, box_ioa, box_iou, is_truck_cls};
 
 #[derive(Debug, Clone)]
 pub struct TrackerConfig {
@@ -44,18 +44,25 @@ struct Tracklet {
     tracker_id: i64,
     cx: f32,
     cy: f32,
+    last_cx: f32,
+    last_cy: f32,
     w: f32,
     h: f32,
     vx: f32,
     vy: f32,
     vw: f32,
     vh: f32,
+    area: f32,
+    is_motor: bool,
+    occluded_by_large: bool,
+    elapsed_dt_ratio: f32,
     time_since_update: usize,
     hits: usize,
 }
 
 impl Tracklet {
-    fn from_box(xyxy: [f32; 4], tracker_id: i64) -> Self {
+    fn from_det(det: &Detection, tracker_id: i64) -> Self {
+        let xyxy = det.xyxy;
         let w = (xyxy[2] - xyxy[0]).max(1.0);
         let h = (xyxy[3] - xyxy[1]).max(1.0);
         let cx = xyxy[0] + w * 0.5;
@@ -64,47 +71,77 @@ impl Tracklet {
             tracker_id,
             cx,
             cy,
+            last_cx: cx,
+            last_cy: cy,
             w,
             h,
             vx: 0.0,
             vy: 0.0,
             vw: 0.0,
             vh: 0.0,
+            area: w * h,
+            is_motor: det.class_id == MOTOR_CLS || det.demoted_car,
+            occluded_by_large: false,
+            elapsed_dt_ratio: 0.0,
             time_since_update: 0,
             hits: 1,
         }
     }
 
-    fn predict(&mut self) {
-        self.cx += self.vx;
-        self.cy += self.vy;
-        self.w = (self.w + self.vw).max(1.0);
-        self.h = (self.h + self.vh).max(1.0);
+    fn predict(&mut self, pred_dt_ratio: f32, raw_dt_ratio: f32) {
+        if self.time_since_update > 0 {
+            self.vw = 0.0;
+            self.vh = 0.0;
+        }
+        if self.time_since_update > 3 {
+            self.vx *= 0.92;
+            self.vy *= 0.92;
+        }
+        self.cx += self.vx * pred_dt_ratio;
+        self.cy += self.vy * pred_dt_ratio;
+        self.w = (self.w + self.vw * pred_dt_ratio).max(1.0);
+        self.h = (self.h + self.vh * pred_dt_ratio).max(1.0);
+        self.elapsed_dt_ratio = (self.elapsed_dt_ratio + raw_dt_ratio).min(25.0);
         self.time_since_update += 1;
     }
 
-    fn update(&mut self, xyxy: [f32; 4]) {
+    fn update(&mut self, det: &Detection, dt_ratio: f32) {
+        let xyxy = det.xyxy;
         let nw = (xyxy[2] - xyxy[0]).max(1.0);
         let nh = (xyxy[3] - xyxy[1]).max(1.0);
         let ncx = xyxy[0] + nw * 0.5;
         let ncy = xyxy[1] + nh * 0.5;
+        let eff_dt = self.elapsed_dt_ratio.max(dt_ratio).max(0.5);
 
-        let alpha = 0.7f32;
-        let beta = 0.3f32;
-        let dvx = ncx - self.cx;
-        let dvy = ncy - self.cy;
-        let dvw = nw - self.w;
-        let dvh = nh - self.h;
+        let dvx = (ncx - self.last_cx) / eff_dt;
+        let dvy = (ncy - self.last_cy) / eff_dt;
+        let dvw = (nw - self.w) / eff_dt;
+        let dvh = (nh - self.h) / eff_dt;
 
-        self.vx = alpha * self.vx + beta * dvx;
-        self.vy = alpha * self.vy + beta * dvy;
-        self.vw = alpha * self.vw + beta * dvw;
-        self.vh = alpha * self.vh + beta * dvh;
+        if self.hits == 1 {
+            self.vx = dvx;
+            self.vy = dvy;
+            self.vw = 0.0;
+            self.vh = 0.0;
+        } else {
+            let alpha = 0.5f32;
+            let beta = 0.5f32;
+            self.vx = alpha * self.vx + beta * dvx;
+            self.vy = alpha * self.vy + beta * dvy;
+            self.vw = alpha * self.vw + beta * dvw;
+            self.vh = alpha * self.vh + beta * dvh;
+        }
 
         self.cx = ncx;
         self.cy = ncy;
+        self.last_cx = ncx;
+        self.last_cy = ncy;
         self.w = nw;
         self.h = nh;
+        self.area = nw * nh;
+        self.is_motor = det.class_id == MOTOR_CLS || det.demoted_car;
+        self.occluded_by_large = false;
+        self.elapsed_dt_ratio = 0.0;
         self.time_since_update = 0;
         self.hits += 1;
     }
@@ -243,6 +280,8 @@ pub struct CBIoUTracker {
     tracks: Vec<Tracklet>,
     next_id: i64,
     frame_id: usize,
+    night_mode: bool,
+    night_conf_boost: f32,
 }
 
 impl CBIoUTracker {
@@ -252,7 +291,14 @@ impl CBIoUTracker {
             tracks: Vec::new(),
             next_id: 1,
             frame_id: 0,
+            night_mode: false,
+            night_conf_boost: 0.0,
         }
+    }
+
+    pub fn set_night_mode(&mut self, is_night: bool, conf_boost: f32) {
+        self.night_mode = is_night;
+        self.night_conf_boost = conf_boost.max(0.0);
     }
 
     fn allocate_id(&mut self) -> i64 {
@@ -268,9 +314,55 @@ impl CBIoUTracker {
     }
 
     pub fn update(&mut self, dets: &[Detection]) -> Vec<TrackedDetection> {
+        self.update_with_dt(dets, 1.0 / 25.0)
+    }
+
+    fn is_compatible_match(trk: &Tracklet, det: &Detection) -> bool {
+        let det_is_motor = det.class_id == MOTOR_CLS || det.demoted_car;
+        let dw = (det.xyxy[2] - det.xyxy[0]).max(1.0);
+        let dh = (det.xyxy[3] - det.xyxy[1]).max(1.0);
+        let det_area = dw * dh;
+        let area_ratio = det_area / trk.area.max(1.0);
+        // Block cross-group ID theft when box areas diverge sharply (e.g. SUV swallowing a scooter).
+        if trk.is_motor != det_is_motor && !det.demoted_car && !(0.25..=4.0).contains(&area_ratio) {
+            return false;
+        }
+        // Block opposite-direction ID theft on established moving tracks (e.g. oncoming lane at frame edge).
+        let speed = trk.vx.hypot(trk.vy);
+        if trk.hits >= 3 && speed >= 6.0 {
+            let dcx = det.xyxy[0] + dw * 0.5;
+            let dcy = det.xyxy[1] + dh * 0.5;
+            let mdx = dcx - trk.last_cx;
+            let mdy = dcy - trk.last_cy;
+            let mlen = mdx.hypot(mdy);
+            if mlen >= 10.0 {
+                let cos_a = (trk.vx * mdx + trk.vy * mdy) / (speed * mlen);
+                if cos_a < -0.35 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn update_with_dt(&mut self, dets: &[Detection], dt_sec: f64) -> Vec<TrackedDetection> {
+        let raw_dt_ratio = (dt_sec / 0.04).clamp(0.5, 18.0) as f32;
+        let pred_dt_ratio = if raw_dt_ratio > 4.0 {
+            4.0 + (raw_dt_ratio - 4.0) * 0.65
+        } else {
+            raw_dt_ratio
+        };
+        let act_boost = if self.night_mode {
+            self.night_conf_boost
+        } else {
+            0.0
+        };
+        let eff_track_act = self.cfg.track_activation_threshold + act_boost;
+        let eff_low_act = self.cfg.low_conf_activation_threshold + act_boost;
+
         self.frame_id += 1;
         for t in &mut self.tracks {
-            t.predict();
+            t.predict(pred_dt_ratio, raw_dt_ratio);
         }
 
         if dets.is_empty() {
@@ -279,6 +371,12 @@ impl CBIoUTracker {
                 .retain(|t| t.tracker_id >= 0 && t.time_since_update <= max_lost);
             return Vec::new();
         }
+
+        let large_boxes: Vec<[f32; 4]> = dets
+            .iter()
+            .filter(|d| is_truck_cls(d.class_id))
+            .map(|d| d.xyxy)
+            .collect();
 
         let mut high_indices = Vec::new();
         let mut low_indices = Vec::new();
@@ -313,9 +411,21 @@ impl CBIoUTracker {
             } else {
                 let mut scores1 = vec![vec![0.0f32; high_indices.len()]; confirmed_pool.len()];
                 for (r, &ti) in confirmed_pool.iter().enumerate() {
-                    let tbox = self.tracks[ti].predicted_xyxy();
+                    let trk = &self.tracks[ti];
+                    let tbox = trk.predicted_xyxy();
+                    let mut buf_ratio = if trk.occluded_by_large {
+                        0.65
+                    } else {
+                        self.cfg.buffer_ratio_first
+                    };
+                    if raw_dt_ratio >= 4.0 {
+                        buf_ratio = buf_ratio.max(0.55);
+                    }
                     for (c, &di) in high_indices.iter().enumerate() {
-                        let biou = buffered_iou(tbox, dets[di].xyxy, self.cfg.buffer_ratio_first);
+                        if !Self::is_compatible_match(trk, &dets[di]) {
+                            continue;
+                        }
+                        let biou = buffered_iou(tbox, dets[di].xyxy, buf_ratio);
                         scores1[r][c] = biou * dets[di].confidence;
                     }
                 }
@@ -328,7 +438,7 @@ impl CBIoUTracker {
         for (r, c) in matched1 {
             let ti = confirmed_pool[r];
             let di = high_indices[c];
-            self.tracks[ti].update(dets[di].xyxy);
+            self.tracks[ti].update(&dets[di], raw_dt_ratio);
             if self.tracks[ti].hits >= self.cfg.minimum_consecutive_frames
                 && self.tracks[ti].tracker_id == -1
             {
@@ -340,11 +450,111 @@ impl CBIoUTracker {
             });
         }
 
-        // Step 2: Low-conf dets vs remaining active tracks (time_since_update <= 5, buffer_ratio_second)
-        let remaining_active: Vec<usize> = unmatched_pool1
+        // Tier 1.5: speed-gated centroid fallback for fast movers with no buffered IoU overlap.
+        let tier15_pool: Vec<usize> = unmatched_pool1
+            .iter()
+            .map(|&r| confirmed_pool[r])
+            .filter(|&ti| self.tracks[ti].time_since_update <= 3)
+            .collect();
+        let tier15_high: Vec<usize> = unmatched_high1.iter().map(|&c| high_indices[c]).collect();
+        let mut matched_pool_tis = Vec::new();
+        let mut matched_high_dis = Vec::new();
+        if !tier15_pool.is_empty() && !tier15_high.is_empty() {
+            let mut scores15 = vec![vec![0.0f32; tier15_high.len()]; tier15_pool.len()];
+            let (area_lo, area_hi) = if raw_dt_ratio >= 2.0 {
+                (0.18f32, 5.5f32)
+            } else {
+                (0.40f32, 2.50f32)
+            };
+            for (r, &ti) in tier15_pool.iter().enumerate() {
+                let trk = &self.tracks[ti];
+                let speed = trk.vx.hypot(trk.vy);
+                for (c, &di) in tier15_high.iter().enumerate() {
+                    let det = &dets[di];
+                    let det_is_motor = det.class_id == MOTOR_CLS || det.demoted_car;
+                    if trk.is_motor != det_is_motor {
+                        continue;
+                    }
+                    let dw = (det.xyxy[2] - det.xyxy[0]).max(1.0);
+                    let dh = (det.xyxy[3] - det.xyxy[1]).max(1.0);
+                    let det_area = dw * dh;
+                    let area_ratio = det_area / trk.area.max(1.0);
+                    if !(area_lo..=area_hi).contains(&area_ratio) {
+                        continue;
+                    }
+                    let dcx = det.xyxy[0] + dw * 0.5;
+                    let dcy = det.xyxy[1] + dh * 0.5;
+                    let dist = (dcx - trk.cx).hypot(dcy - trk.cy);
+                    let max_dim = trk.w.max(trk.h).max(dw).max(dh);
+                    let max_dist = (2.5 * max_dim).max(140.0 * pred_dt_ratio);
+                    if dist > max_dist {
+                        continue;
+                    }
+                    if trk.hits >= 2 && speed >= 8.0 {
+                        let mdx = dcx - trk.last_cx;
+                        let mdy = dcy - trk.last_cy;
+                        let mlen = mdx.hypot(mdy);
+                        if mlen > 1e-3 {
+                            let cos_a = (trk.vx * mdx + trk.vy * mdy) / (speed * mlen);
+                            let min_cos = if (0.40..=2.50).contains(&area_ratio) {
+                                0.70
+                            } else {
+                                0.78
+                            };
+                            if cos_a < min_cos {
+                                continue;
+                            }
+                        }
+                    }
+                    scores15[r][c] = 1.0 - dist / (max_dist + 1.0);
+                }
+            }
+            let (matched15, _, _) = linear_sum_assignment_max_score(&scores15, 0.01);
+            for (r, c) in matched15 {
+                let ti = tier15_pool[r];
+                let di = tier15_high[c];
+                matched_pool_tis.push(ti);
+                matched_high_dis.push(di);
+                self.tracks[ti].update(&dets[di], raw_dt_ratio);
+                out.push(TrackedDetection {
+                    det: dets[di].clone(),
+                    tracker_id: self.tracks[ti].tracker_id,
+                });
+            }
+        }
+
+        let remaining_pool1: Vec<usize> = unmatched_pool1
             .into_iter()
             .map(|r| confirmed_pool[r])
-            .filter(|&ti| self.tracks[ti].time_since_update <= 5)
+            .filter(|ti| !matched_pool_tis.contains(ti))
+            .collect();
+        let remaining_high1: Vec<usize> = unmatched_high1
+            .into_iter()
+            .map(|c| high_indices[c])
+            .filter(|di| !matched_high_dis.contains(di))
+            .collect();
+
+        // Mark lost tracks hidden behind a live truck/bus for extended Step 2 recovery.
+        for &ti in &remaining_pool1 {
+            let tbox = self.tracks[ti].predicted_xyxy();
+            if large_boxes.iter().any(|&lbox| {
+                buffered_iou(tbox, lbox, 0.25) > 0.10 || box_ioa(tbox, lbox) > 0.25
+            }) {
+                self.tracks[ti].occluded_by_large = true;
+            }
+        }
+
+        // Step 2: Low-conf dets vs remaining active tracks (extended TTL/buffer if occluded by truck/bus)
+        let remaining_active: Vec<usize> = remaining_pool1
+            .into_iter()
+            .filter(|&ti| {
+                let ttl = if self.tracks[ti].occluded_by_large {
+                    15
+                } else {
+                    5
+                };
+                self.tracks[ti].time_since_update <= ttl
+            })
             .collect();
 
         let (matched2, _, unmatched_low2) = if remaining_active.is_empty() || low_indices.is_empty() {
@@ -356,10 +566,18 @@ impl CBIoUTracker {
         } else {
             let mut scores2 = vec![vec![0.0f32; low_indices.len()]; remaining_active.len()];
             for (r, &ti) in remaining_active.iter().enumerate() {
-                let tbox = self.tracks[ti].predicted_xyxy();
+                let trk = &self.tracks[ti];
+                let tbox = trk.predicted_xyxy();
+                let buf_ratio = if trk.occluded_by_large {
+                    0.65
+                } else {
+                    self.cfg.buffer_ratio_second
+                };
                 for (c, &di) in low_indices.iter().enumerate() {
-                    scores2[r][c] =
-                        buffered_iou(tbox, dets[di].xyxy, self.cfg.buffer_ratio_second);
+                    if !Self::is_compatible_match(trk, &dets[di]) {
+                        continue;
+                    }
+                    scores2[r][c] = buffered_iou(tbox, dets[di].xyxy, buf_ratio);
                 }
             }
             linear_sum_assignment_max_score(&scores2, self.cfg.minimum_iou_threshold_second_assoc)
@@ -368,7 +586,7 @@ impl CBIoUTracker {
         for (r, c) in matched2 {
             let ti = remaining_active[r];
             let di = low_indices[c];
-            self.tracks[ti].update(dets[di].xyxy);
+            self.tracks[ti].update(&dets[di], raw_dt_ratio);
             out.push(TrackedDetection {
                 det: dets[di].clone(),
                 tracker_id: self.tracks[ti].tracker_id,
@@ -377,7 +595,7 @@ impl CBIoUTracker {
         let mut remaining_low = Vec::new();
         for c in unmatched_low2 {
             let di = low_indices[c];
-            if dets[di].confidence >= self.cfg.low_conf_activation_threshold {
+            if dets[di].confidence >= eff_low_act {
                 remaining_low.push(di);
             } else {
                 out.push(TrackedDetection {
@@ -388,33 +606,35 @@ impl CBIoUTracker {
         }
 
         // Active-track overlap guard: drop unmatched dets overlapping confirmed tracks updated this frame
-        let active_confirmed: Vec<([f32; 4], bool)> = out
+        let active_confirmed: Vec<([f32; 4], bool, bool)> = out
             .iter()
             .filter(|td| td.tracker_id >= 0)
             .map(|td| {
                 let is_motor = td.det.class_id == MOTOR_CLS || td.det.demoted_car;
-                (td.det.xyxy, is_motor)
+                let is_large = is_truck_cls(td.det.class_id);
+                (td.det.xyxy, is_motor, is_large)
             })
             .collect();
 
         let overlaps_active_confirmed = |det: &Detection| -> bool {
             let det_is_motor = det.class_id == MOTOR_CLS || det.demoted_car;
-            active_confirmed.iter().any(|&(abox, act_is_motor)| {
+            active_confirmed.iter().any(|&(abox, act_is_motor, act_is_large)| {
                 let same_group = det_is_motor == act_is_motor;
                 let motor_in_non_motor = det_is_motor && !act_is_motor;
                 if !(same_group || motor_in_non_motor) {
                     return false;
                 }
-                box_iou(det.xyxy, abox) >= 0.38
-                    || box_ioa(det.xyxy, abox) >= 0.62
-                    || box_ioa(abox, det.xyxy) >= 0.62
+                let iou = box_iou(det.xyxy, abox);
+                if act_is_large && det.confidence >= 0.45 && iou < 0.30 {
+                    return false;
+                }
+                iou >= 0.38 || box_ioa(det.xyxy, abox) >= 0.62 || box_ioa(abox, det.xyxy) >= 0.62
             })
         };
 
         // Step 3: Remaining unmatched dets (high-conf + activatable low-conf) vs unconfirmed tracks
-        let mut remaining_step3: Vec<usize> = unmatched_high1
-            .iter()
-            .map(|&c| high_indices[c])
+        let mut remaining_step3: Vec<usize> = remaining_high1
+            .into_iter()
             .chain(remaining_low.into_iter())
             .filter(|&di| !overlaps_active_confirmed(&dets[di]))
             .collect();
@@ -433,7 +653,7 @@ impl CBIoUTracker {
             for (r, c) in matched3 {
                 let ti = unconfirmed_pool[r];
                 let di = remaining_step3[c];
-                self.tracks[ti].update(dets[di].xyxy);
+                self.tracks[ti].update(&dets[di], raw_dt_ratio);
                 let is_high = dets[di].confidence >= self.cfg.high_conf_det_threshold;
                 let confirm_needed = if is_high {
                     self.cfg.minimum_consecutive_frames
@@ -469,7 +689,7 @@ impl CBIoUTracker {
 
         // Spawn new tracks for remaining unmatched detections
         for di in remaining_step3 {
-            if dets[di].confidence >= self.cfg.track_activation_threshold {
+            if dets[di].confidence >= eff_track_act {
                 let is_high = dets[di].confidence >= self.cfg.high_conf_det_threshold;
                 let instant_id = if is_high {
                     self.frame_id == 1 || self.cfg.minimum_consecutive_frames <= 1
@@ -477,7 +697,7 @@ impl CBIoUTracker {
                     self.cfg.low_conf_confirm_frames <= 1
                 };
                 let tid = if instant_id { self.allocate_id() } else { -1 };
-                self.tracks.push(Tracklet::from_box(dets[di].xyxy, tid));
+                self.tracks.push(Tracklet::from_det(&dets[di], tid));
                 out.push(TrackedDetection {
                     det: dets[di].clone(),
                     tracker_id: tid,
@@ -606,5 +826,135 @@ mod tests {
         assert_eq!(r2.len(), 1);
         assert_eq!(r2[0].tracker_id, car_id);
         assert_eq!(tracker.tracks.len(), 1);
+    }
+
+    #[test]
+    fn test_fast_motor_90px_per_frame_single_id() {
+        let mut tracker = CBIoUTracker::new(TrackerConfig::default());
+        let mut prev_id = None;
+        for f in 0..5 {
+            let x = 100.0 + (f as f32) * 90.0;
+            let det = vec![Detection::new([x, 200.0, x + 36.0, 248.0], 0.85, MOTOR_CLS)];
+            let r = tracker.update(&det);
+            assert_eq!(r.len(), 1);
+            let tid = r[0].tracker_id;
+            assert!(tid > 0);
+            if let Some(pid) = prev_id {
+                assert_eq!(tid, pid, "fast motor dropped ID at frame {f}");
+            }
+            prev_id = Some(tid);
+        }
+    }
+
+    #[test]
+    fn test_3x_frame_drop_resilience() {
+        let mut tracker = CBIoUTracker::new(TrackerConfig::default());
+        let r1 = tracker.update_with_dt(&[Detection::new([100.0, 200.0, 150.0, 250.0], 0.85, CAR_CLS)], 0.04);
+        let tid = r1[0].tracker_id;
+        let r2 = tracker.update_with_dt(&[Detection::new([130.0, 200.0, 180.0, 250.0], 0.85, CAR_CLS)], 0.04);
+        assert_eq!(r2[0].tracker_id, tid);
+        // 3x dt jump (0.12s -> 90px displacement at 30px/frame)
+        let r3 = tracker.update_with_dt(&[Detection::new([220.0, 200.0, 270.0, 250.0], 0.85, CAR_CLS)], 0.12);
+        assert_eq!(r3[0].tracker_id, tid);
+    }
+
+    #[test]
+    fn test_opposite_lane_non_swap() {
+        let mut tracker = CBIoUTracker::new(TrackerConfig::default());
+        let r1 = tracker.update(&[Detection::new([100.0, 200.0, 150.0, 250.0], 0.85, CAR_CLS)]);
+        let tid_right = r1[0].tracker_id;
+        let r2 = tracker.update(&[Detection::new([125.0, 200.0, 175.0, 250.0], 0.85, CAR_CLS)]);
+        assert_eq!(r2[0].tracker_id, tid_right);
+        // Eastbound det drops; opposite westbound det appears near last position -> must NOT steal ID.
+        let r3 = tracker.update(&[Detection::new([70.0, 200.0, 120.0, 250.0], 0.85, CAR_CLS)]);
+        assert_eq!(r3.len(), 1);
+        assert_ne!(r3[0].tracker_id, tid_right);
+    }
+
+    #[test]
+    fn test_occluded_by_large_12_frame_recovery() {
+        use crate::detector::TRUCK_CLS;
+        let mut tracker = CBIoUTracker::new(TrackerConfig::default());
+        let r1 = tracker.update(&[Detection::new([200.0, 200.0, 240.0, 245.0], 0.85, CAR_CLS)]);
+        let car_id = r1[0].tracker_id;
+        let r2 = tracker.update(&[Detection::new([208.0, 200.0, 248.0, 245.0], 0.85, CAR_CLS)]);
+        assert_eq!(r2[0].tracker_id, car_id);
+        // Truck covers the car for 12 frames while moving slightly.
+        for f in 0..12 {
+            let tx = 180.0 + (f as f32) * 4.0;
+            let truck = Detection::new([tx, 150.0, tx + 160.0, 310.0], 0.90, TRUCK_CLS);
+            let _ = tracker.update(&[truck]);
+        }
+        // Car reappears with low-conf det near damped predicted position.
+        let reappear = Detection::new([280.0, 200.0, 320.0, 245.0], 0.32, CAR_CLS);
+        let truck = Detection::new([228.0, 150.0, 388.0, 310.0], 0.90, TRUCK_CLS);
+        let r_rec = tracker.update(&[truck, reappear]);
+        let found = r_rec.iter().find(|td| td.det.class_id == CAR_CLS).expect("car recovered");
+        assert_eq!(found.tracker_id, car_id);
+    }
+
+    #[test]
+    fn test_night_activation_boost_only_gates_new_tracks() {
+        let mut tracker = CBIoUTracker::new(TrackerConfig {
+            track_activation_threshold: 0.25,
+            low_conf_activation_threshold: 0.35,
+            high_conf_det_threshold: 0.50,
+            low_conf_confirm_frames: 4,
+            ..Default::default()
+        });
+        tracker.set_night_mode(true, 0.08);
+        // 0.38 < 0.35 + 0.08 = 0.43 -> must NOT spawn unconfirmed track.
+        let r1 = tracker.update(&[Detection::new([10.0, 10.0, 50.0, 60.0], 0.38, MOTOR_CLS)]);
+        assert_eq!(r1[0].tracker_id, -1);
+        assert!(tracker.tracks.is_empty());
+
+        // Existing active track still matches a 0.38 det in Step 2.
+        let r_hi = tracker.update(&[Detection::new([100.0, 100.0, 140.0, 150.0], 0.85, MOTOR_CLS)]);
+        let tid = r_hi[0].tracker_id;
+        assert!(tid > 0);
+        let r_lo = tracker.update(&[Detection::new([102.0, 101.0, 142.0, 151.0], 0.38, MOTOR_CLS)]);
+        assert_eq!(r_lo[0].tracker_id, tid);
+    }
+
+    #[test]
+    fn test_cross_class_large_suv_cannot_steal_motor_id() {
+        let mut tracker = CBIoUTracker::new(TrackerConfig::default());
+        let r1 = tracker.update(&[Detection::new([200.0, 300.0, 260.0, 380.0], 0.85, MOTOR_CLS)]);
+        let motor_id = r1[0].tracker_id;
+        let r2 = tracker.update(&[Detection::new([212.0, 290.0, 272.0, 370.0], 0.85, MOTOR_CLS)]);
+        assert_eq!(r2[0].tracker_id, motor_id);
+        // Overlapping 20x larger SUV appears where motor was -> must NOT inherit motor_id.
+        let r3 = tracker.update(&[Detection::new([120.0, 180.0, 440.0, 480.0], 0.90, CAR_CLS)]);
+        assert_eq!(r3.len(), 1);
+        assert_ne!(r3[0].tracker_id, motor_id);
+    }
+
+    #[test]
+    fn test_opposite_direction_id_theft_blocked_even_with_overlap() {
+        let mut tracker = CBIoUTracker::new(TrackerConfig::default());
+        let mut mid = -1;
+        for f in 0..4 {
+            let x = 200.0 - (f as f32) * 14.0;
+            let y = 500.0 + (f as f32) * 14.0;
+            let r = tracker.update(&[Detection::new([x, y, x + 70.0, y + 80.0], 0.85, MOTOR_CLS)]);
+            mid = r[0].tracker_id;
+        }
+        // Established down-left track; oncoming vehicle overlaps near last_cx/cy but moves up-right.
+        let r_opp = tracker.update(&[Detection::new([185.0, 515.0, 295.0, 605.0], 0.85, CAR_CLS)]);
+        assert_eq!(r_opp.len(), 1);
+        assert_ne!(r_opp[0].tracker_id, mid);
+    }
+
+    #[test]
+    fn test_rtsp_stall_0_8s_retains_motor_with_perspective_shrink() {
+        let mut tracker = CBIoUTracker::new(TrackerConfig::default());
+        let r1 = tracker.update_with_dt(&[Detection::new([100.0, 500.0, 190.0, 610.0], 0.85, MOTOR_CLS)], 0.04);
+        let mid = r1[0].tracker_id;
+        let r2 = tracker.update_with_dt(&[Detection::new([115.0, 488.0, 200.0, 595.0], 0.85, MOTOR_CLS)], 0.04);
+        assert_eq!(r2[0].tracker_id, mid);
+        // 0.8s RTSP stall: scooter moves up-right (~220px) and shrinks ~3.5x in perspective.
+        let r3 = tracker.update_with_dt(&[Detection::new([320.0, 330.0, 370.0, 385.0], 0.85, MOTOR_CLS)], 0.80);
+        assert_eq!(r3.len(), 1);
+        assert_eq!(r3[0].tracker_id, mid);
     }
 }

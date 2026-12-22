@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::config::CanonicalZone;
 use crate::detector::{
     CAR_CLS, DEFAULT_SCALE_FAR, DEFAULT_SCALE_NEAR, DEFAULT_TRUCK_MIN_HEIGHT_RATIO, MOTOR_CLS,
-    extract_polygon_y_bounds, is_truck_cls, perspective_scale_for_y,
+    extract_polygon_y_bounds, is_truck_cls, perspective_linear_scale_for_y,
+    perspective_scale_for_y,
 };
 use crate::stats::ClassCounts;
 use crate::tracker::TrackedDetection;
@@ -41,6 +42,16 @@ fn bbox_iou_f64(a: [f64; 4], b: [f64; 4]) -> f64 {
     let area_a = (a[2] - a[0]).max(0.0) * (a[3] - a[1]).max(0.0);
     let area_b = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
     inter / (area_a + area_b - inter).max(1e-6)
+}
+
+fn box_ioa_f64(inner: [f64; 4], outer: [f64; 4]) -> f64 {
+    let ix1 = inner[0].max(outer[0]);
+    let iy1 = inner[1].max(outer[1]);
+    let ix2 = inner[2].min(outer[2]);
+    let iy2 = inner[3].min(outer[3]);
+    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+    let area = (inner[2] - inner[0]).max(0.0) * (inner[3] - inner[1]).max(0.0);
+    inter / area.max(1e-6)
 }
 
 fn point_to_segment_dist(pt: (f64, f64), a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -217,6 +228,10 @@ pub struct ZoneCounterConfig {
     pub stationary_lock_clear_frames: usize,
     pub allow_overtake_cross_zone: bool,
     pub overtake_max_dist_px: Option<f64>,
+    pub overtake_min_frames: usize,
+    pub overtake_max_angle_deg: f64,
+    pub overtake_min_disp_mult: f64,
+    pub occlusion_ghost_ttl_mult: f64,
     pub cabin_rel_speed_px: f64,
 }
 
@@ -260,6 +275,10 @@ impl Default for ZoneCounterConfig {
             stationary_lock_clear_frames: 15,
             allow_overtake_cross_zone: true,
             overtake_max_dist_px: None,
+            overtake_min_frames: 2,
+            overtake_max_angle_deg: 45.0,
+            overtake_min_disp_mult: 2.0,
+            occlusion_ghost_ttl_mult: 2.5,
             cabin_rel_speed_px: 3.0,
         }
     }
@@ -273,6 +292,13 @@ enum AcceptOutcome {
     Accepted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlapDecision {
+    None,
+    Suppress,
+    Defer,
+}
+
 struct DetGeom {
     idx: usize,
     tid: i64,
@@ -282,6 +308,7 @@ struct DetGeom {
     bbox: [f64; 4],
     w_box: f64,
     h_box: f64,
+    area: f64,
     conf: f32,
     prev: Option<(f64, f64)>,
     lin_scale: f64,
@@ -339,6 +366,8 @@ struct RecentCountedTrack {
     bbox: [f64; 4],
     vx: f64,
     vy: f64,
+    vx_sec: f64,
+    vy_sec: f64,
     frame_idx: usize,
     t: f64,
 }
@@ -358,6 +387,8 @@ pub struct ZoneCounter {
     pub suppressed_cabin: u64,
     pub suppressed_direction: u64,
     pub ghost_handovers: u64,
+    pub reattributed_count: u64,
+    pub overtake_count: u64,
     pub n_frames: u64,
     pub occupancy: u32,
     pub total_by_class: HashMap<String, u64>,
@@ -366,13 +397,16 @@ pub struct ZoneCounter {
     frame_idx: usize,
     last_now: Option<f64>,
     counted_track_zone: HashMap<i64, usize>,
+    counted_area: HashMap<i64, f64>,
+    frames_since_in_zone: HashMap<i64, usize>,
+    occluded_by_truck: HashSet<i64>,
     counted_id_class: Vec<HashMap<i64, String>>,
     counted: Vec<HashSet<i64>>,
     recent: Vec<VecDeque<(f64, f64, f64, &'static str)>>,
     recent_counted_tracks: Vec<HashMap<i64, RecentCountedTrack>>,
     zone_ghost: Vec<HashMap<i64, (f64, f64)>>,
 
-    class_hist: HashMap<i64, VecDeque<(i64, f32)>>,
+    class_hist: HashMap<i64, VecDeque<(i64, f32, f64, bool)>>,
     first_cls: HashMap<i64, Vec<i64>>,
     car_lock_latched: HashSet<i64>,
     truck_lock_latched: HashSet<i64>,
@@ -382,6 +416,7 @@ pub struct ZoneCounter {
 
     prev: HashMap<i64, (f64, f64)>,
     vel: HashMap<i64, (f64, f64)>,
+    vel_sec: HashMap<i64, (f64, f64)>,
     last_valid_dir: HashMap<i64, (f64, f64)>,
     last_box: HashMap<i64, [f64; 4]>,
     start: HashMap<i64, (f64, f64)>,
@@ -389,9 +424,13 @@ pub struct ZoneCounter {
     missing: HashMap<i64, usize>,
     zone_still: HashMap<i64, HashMap<usize, usize>>,
     born_frame: HashMap<i64, usize>,
+    born_t: HashMap<i64, f64>,
     birth_centroid: HashMap<i64, (f64, f64)>,
     birth_box: HashMap<i64, [f64; 4]>,
+    birth_area: HashMap<i64, f64>,
+    birth_y: HashMap<i64, f64>,
     last_seen_frame: HashMap<i64, usize>,
+    last_seen_t: HashMap<i64, f64>,
     last_centroid: HashMap<i64, (f64, f64)>,
     pos_hist: HashMap<i64, VecDeque<(f64, f64)>>,
     motion_state: HashMap<i64, MotionState>,
@@ -419,6 +458,8 @@ impl ZoneCounter {
             suppressed_cabin: 0,
             suppressed_direction: 0,
             ghost_handovers: 0,
+            reattributed_count: 0,
+            overtake_count: 0,
             n_frames: 0,
             occupancy: 0,
             total_by_class: HashMap::new(),
@@ -426,6 +467,9 @@ impl ZoneCounter {
             frame_idx: 0,
             last_now: None,
             counted_track_zone: HashMap::new(),
+            counted_area: HashMap::new(),
+            frames_since_in_zone: HashMap::new(),
+            occluded_by_truck: HashSet::new(),
             counted_id_class: Vec::new(),
             counted: Vec::new(),
             recent: Vec::new(),
@@ -440,6 +484,7 @@ impl ZoneCounter {
             last_truck_cls: HashMap::new(),
             prev: HashMap::new(),
             vel: HashMap::new(),
+            vel_sec: HashMap::new(),
             last_valid_dir: HashMap::new(),
             last_box: HashMap::new(),
             start: HashMap::new(),
@@ -447,9 +492,13 @@ impl ZoneCounter {
             missing: HashMap::new(),
             zone_still: HashMap::new(),
             born_frame: HashMap::new(),
+            born_t: HashMap::new(),
             birth_centroid: HashMap::new(),
             birth_box: HashMap::new(),
+            birth_area: HashMap::new(),
+            birth_y: HashMap::new(),
             last_seen_frame: HashMap::new(),
+            last_seen_t: HashMap::new(),
             last_centroid: HashMap::new(),
             pos_hist: HashMap::new(),
             motion_state: HashMap::new(),
@@ -528,6 +577,8 @@ impl ZoneCounter {
         self.suppressed_cabin = 0;
         self.suppressed_direction = 0;
         self.ghost_handovers = 0;
+        self.reattributed_count = 0;
+        self.overtake_count = 0;
         self.occupancy = 0;
         self.total_by_class.clear();
         self.counts_by_direction = self
@@ -536,6 +587,9 @@ impl ZoneCounter {
             .map(|z| (z.name.clone(), ClassCounts::default()))
             .collect();
         self.counted_track_zone.clear();
+        self.counted_area.clear();
+        self.frames_since_in_zone.clear();
+        self.occluded_by_truck.clear();
         self.class_hist.clear();
         self.first_cls.clear();
         self.car_lock_latched.clear();
@@ -545,6 +599,7 @@ impl ZoneCounter {
         self.last_truck_cls.clear();
         self.prev.clear();
         self.vel.clear();
+        self.vel_sec.clear();
         self.last_valid_dir.clear();
         self.last_box.clear();
         self.start.clear();
@@ -552,9 +607,13 @@ impl ZoneCounter {
         self.missing.clear();
         self.zone_still.clear();
         self.born_frame.clear();
+        self.born_t.clear();
         self.birth_centroid.clear();
         self.birth_box.clear();
+        self.birth_area.clear();
+        self.birth_y.clear();
         self.last_seen_frame.clear();
+        self.last_seen_t.clear();
         self.last_centroid.clear();
         self.pos_hist.clear();
         self.motion_state.clear();
@@ -612,7 +671,37 @@ impl ZoneCounter {
     }
 
     fn linear_perspective_scale(&self, y2: f64) -> f64 {
-        self.perspective_scale(y2).max(0.01).sqrt()
+        perspective_linear_scale_for_y(
+            y2,
+            self.zone_y_far,
+            self.zone_y_mid,
+            self.zone_y_near,
+            self.cfg.scale_far,
+            self.cfg.scale_near,
+            true,
+        )
+    }
+
+    fn scan_zones(&self, zi: usize) -> std::ops::Range<usize> {
+        if self.single_count_per_track {
+            0..self.zones.len()
+        } else {
+            zi..zi + 1
+        }
+    }
+
+    fn occlusion_ghost_ttl(&self) -> usize {
+        let m = self.cfg.occlusion_ghost_ttl_mult;
+        let clamped = if m.is_finite() { m.max(1.0) } else { 1.0 };
+        (self.cfg.ghost_ttl_frames as f64 * clamped).round() as usize
+    }
+
+    fn ghost_ttl_for(&self, tid: i64) -> usize {
+        if self.occluded_by_truck.contains(&tid) {
+            self.occlusion_ghost_ttl()
+        } else {
+            self.cfg.ghost_ttl_frames
+        }
     }
 
     fn pos_hist_maxlen(&self) -> usize {
@@ -714,27 +803,46 @@ impl ZoneCounter {
         if h.is_empty() {
             return fallback;
         }
-        let mut votes: HashMap<i64, (usize, f64)> = HashMap::new();
-        for &(cls, conf) in h {
-            let ent = votes.entry(cls).or_insert((0, 0.0));
-            ent.0 += 1;
-            ent.1 += conf as f64;
+        let max_area = h
+            .iter()
+            .map(|&(_, _, area, _)| area)
+            .fold(0.0f64, f64::max)
+            .max(1.0);
+
+        let mut votes: HashMap<i64, (f64, usize)> = HashMap::new();
+        for &(cls, conf, area, is_demoted) in h {
+            let area_w = (area / max_area).sqrt().clamp(0.35, 1.0);
+            let dem_w = if is_demoted
+                && h.iter().filter(|&&(_, _, a, d)| !d && a > area).count() >= 2
+            {
+                0.45
+            } else {
+                1.0
+            };
+            let ent = votes.entry(cls).or_insert((0.0, 0));
+            ent.0 += (conf as f64) * area_w * dem_w;
+            ent.1 += 1;
         }
         votes
             .into_iter()
             .max_by(|(_, a), (_, b)| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                a.0.partial_cmp(&b.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
             })
             .map(|(c, _)| c)
             .unwrap_or(fallback)
     }
 
-    fn longest_non_run(hist: &VecDeque<(i64, f32)>, target: i64) -> usize {
+    fn longest_non_run(
+        hist: &VecDeque<(i64, f32, f64, bool)>,
+        target: i64,
+        ignore_demoted: bool,
+    ) -> usize {
         let mut longest = 0usize;
         let mut run = 0usize;
-        for &(c, _) in hist {
-            if c == target {
+        for &(c, _, _, dem) in hist {
+            if c == target && !(ignore_demoted && dem) {
                 run = 0;
             } else {
                 run += 1;
@@ -758,9 +866,12 @@ impl ZoneCounter {
         {
             return false;
         }
-        self.class_hist
-            .get(&tid)
-            .is_some_and(|h| h.iter().filter(|&&(c, _)| c == CAR_CLS).count() >= self.cfg.car_lock_frames)
+        self.class_hist.get(&tid).is_some_and(|h| {
+            h.iter()
+                .filter(|&&(c, _, _, dem)| c == CAR_CLS && !dem)
+                .count()
+                >= self.cfg.car_lock_frames
+        })
     }
 
     pub fn resolved_class(&self, tid: i64, fallback: i64) -> i64 {
@@ -774,9 +885,13 @@ impl ZoneCounter {
         if vote == MOTOR_CLS {
             return vote;
         }
-        let motor_seen = h.iter().filter(|&&(c, _)| c == MOTOR_CLS).count();
+        // Exclude demoted CAR->MOTOR frames so far cars don't lock as motor.
+        let motor_seen = h
+            .iter()
+            .filter(|&&(c, _, _, dem)| c == MOTOR_CLS && !dem)
+            .count();
         if motor_seen >= self.cfg.motor_lock_frames
-            && Self::longest_non_run(h, MOTOR_CLS) <= self.cfg.motor_flip_frames
+            && Self::longest_non_run(h, MOTOR_CLS, true) <= self.cfg.motor_flip_frames
         {
             return MOTOR_CLS;
         }
@@ -879,51 +994,87 @@ impl ZoneCounter {
         tid: i64,
         group: &'static str,
         bbox: [f64; 4],
+        lin_scale: f64,
         live: &HashSet<i64>,
-    ) -> bool {
+    ) -> OverlapDecision {
         let area_new = (bbox[2] - bbox[0]).max(0.0) * (bbox[3] - bbox[1]).max(0.0);
         let cx = 0.5 * (bbox[0] + bbox[2]);
         let cy = 0.5 * (bbox[1] + bbox[3]);
-        for &other_tid in live {
-            if other_tid == tid || !self.counted[zi].contains(&other_tid) {
-                continue;
-            }
-            let Some(other_label) = self.counted_id_class[zi].get(&other_tid) else {
-                continue;
-            };
-            let Some(&ob) = self.last_box.get(&other_tid) else {
-                continue;
-            };
-            let other_group = Self::class_group_from_label(other_label);
-            let ix1 = bbox[0].max(ob[0]);
-            let iy1 = bbox[1].max(ob[1]);
-            let ix2 = bbox[2].min(ob[2]);
-            let iy2 = bbox[3].min(ob[3]);
-            let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
-            if inter <= 0.0 {
-                continue;
-            }
-            let area_old = (ob[2] - ob[0]).max(0.0) * (ob[3] - ob[1]).max(0.0);
-            let iou = inter / (area_new + area_old - inter).max(1e-6);
-            let ioa_new_in_old = inter / area_new.max(1e-6);
-            let ioa_old_in_new = inter / area_old.max(1e-6);
-            if group == other_group
-                && (iou >= 0.35 || ioa_new_in_old >= 0.60 || ioa_old_in_new >= 0.60)
-            {
-                return true;
-            }
-            if group == "motor"
-                && other_group == "non_motor"
-                && ioa_new_in_old >= 0.55
-                && ob[0] <= cx
-                && cx <= ob[2]
-                && ob[1] <= cy
-                && cy <= ob[3]
-            {
-                return true;
+        let stop_and_go = self.is_stop_and_go();
+        let rel_thr = self.cfg.cabin_rel_speed_px * lin_scale;
+        let &(nvx, nvy) = self.vel.get(&tid).unwrap_or(&(0.0, 0.0));
+        let mut defer = false;
+
+        for zj in self.scan_zones(zi) {
+            for &other_tid in live {
+                if other_tid == tid || !self.counted[zj].contains(&other_tid) {
+                    continue;
+                }
+                let Some(other_label) = self.counted_id_class[zj].get(&other_tid) else {
+                    continue;
+                };
+                let Some(&ob) = self.last_box.get(&other_tid) else {
+                    continue;
+                };
+                let other_group = Self::class_group_from_label(other_label);
+                let ix1 = bbox[0].max(ob[0]);
+                let iy1 = bbox[1].max(ob[1]);
+                let ix2 = bbox[2].min(ob[2]);
+                let iy2 = bbox[3].min(ob[3]);
+                let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+                if inter <= 0.0 {
+                    continue;
+                }
+                let (ovx, ovy) = *self.vel.get(&other_tid).unwrap_or(&(0.0, 0.0));
+                let rel_speed = (nvx - ovx).hypot(nvy - ovy);
+                if stop_and_go && rel_speed >= rel_thr {
+                    continue;
+                }
+                let area_old = (ob[2] - ob[0]).max(0.0) * (ob[3] - ob[1]).max(0.0);
+                let iou = inter / (area_new + area_old - inter).max(1e-6);
+                let ioa_new_in_old = inter / area_new.max(1e-6);
+                let ioa_old_in_new = inter / area_old.max(1e-6);
+                let x_ov = (bbox[2].min(ob[2]) - bbox[0].max(ob[0])).max(0.0);
+                let min_w = (bbox[2] - bbox[0]).min(ob[2] - ob[0]).max(1.0);
+                let motor_split_hit = group == "motor"
+                    && other_group == "motor"
+                    && rel_speed < 2.0 * lin_scale
+                    && x_ov / min_w >= 0.60
+                    && (iou >= 0.18 || ioa_new_in_old >= 0.35 || ioa_old_in_new >= 0.35);
+                let box_cab_split_hit = group == "non_motor"
+                    && other_group == "non_motor"
+                    && rel_speed < 2.5 * lin_scale
+                    && ((area_new <= 0.30 * area_old && ioa_new_in_old >= 0.25)
+                        || (area_old <= 0.30 * area_new && ioa_old_in_new >= 0.25));
+                let same_grp_hit = group == other_group
+                    && (iou >= 0.35
+                        || ioa_new_in_old >= 0.60
+                        || ioa_old_in_new >= 0.60
+                        || motor_split_hit
+                        || box_cab_split_hit);
+                let motor_nested_hit = group == "motor"
+                    && other_group == "non_motor"
+                    && ioa_new_in_old >= 0.55
+                    && ob[0] <= cx
+                    && cx <= ob[2]
+                    && ob[1] <= cy
+                    && cy <= ob[3];
+                if same_grp_hit || motor_nested_hit {
+                    let uncertain_vel = self.age.get(&tid).copied().unwrap_or(0) < 2
+                        || (nvx.hypot(nvy) < 1.0 && ovx.hypot(ovy) < 1.0);
+                    if stop_and_go && other_label == "truk/bus" && iou < 0.50 && uncertain_vel {
+                        defer = true;
+                        continue;
+                    }
+                    return OverlapDecision::Suppress;
+                }
             }
         }
-        false
+        if defer {
+            OverlapDecision::Defer
+        } else {
+            OverlapDecision::None
+        }
     }
 
     fn class_group_from_label(label: &str) -> &'static str {
@@ -936,6 +1087,7 @@ impl ZoneCounter {
 
     fn record_counted_track(&mut self, zi: usize, tid: i64, group: &'static str, bbox: [f64; 4], now: f64) {
         let (vx, vy) = *self.vel.get(&tid).unwrap_or(&(0.0, 0.0));
+        let (vx_sec, vy_sec) = *self.vel_sec.get(&tid).unwrap_or(&(0.0, 0.0));
         self.recent_counted_tracks[zi].insert(
             tid,
             RecentCountedTrack {
@@ -943,6 +1095,8 @@ impl ZoneCounter {
                 bbox,
                 vx,
                 vy,
+                vx_sec,
+                vy_sec,
                 frame_idx: self.frame_idx,
                 t: now,
             },
@@ -958,105 +1112,145 @@ impl ZoneCounter {
         pt: (f64, f64),
         live: &HashSet<i64>,
         now: f64,
-    ) -> Option<i64> {
-        self.recent_counted_tracks[zi]
-            .retain(|_, ent| now - ent.t <= RECENT_TRACK_TTL_SEC);
+    ) -> Option<(usize, i64)> {
         let born = self.born_frame.get(&tid).copied();
         let area_new = (bbox[2] - bbox[0]).max(0.0) * (bbox[3] - bbox[1]).max(0.0);
-        for (&old, ent) in &self.recent_counted_tracks[zi] {
-            if old == tid || live.contains(&old) || ent.group != group {
-                continue;
-            }
-            if born.is_some_and(|b| b < ent.frame_idx) {
-                continue;
-            }
-            let missed = self.frame_idx.saturating_sub(ent.frame_idx) as f64;
-            let dx = ent.vx * missed;
-            let dy = ent.vy * missed;
-            let px1 = ent.bbox[0] + dx;
-            let py1 = ent.bbox[1] + dy;
-            let px2 = ent.bbox[2] + dx;
-            let py2 = ent.bbox[3] + dy;
-            if px1 <= pt.0 && pt.0 <= px2 && py1 <= pt.1 && pt.1 <= py2 {
-                return Some(old);
-            }
-            let ix1 = bbox[0].max(px1);
-            let iy1 = bbox[1].max(py1);
-            let ix2 = bbox[2].min(px2);
-            let iy2 = bbox[3].min(py2);
-            let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
-            if inter > 0.0 {
-                let area_old = (px2 - px1).max(0.0) * (py2 - py1).max(0.0);
-                let iou = inter / (area_new + area_old - inter).max(1e-6);
-                let ioa_new = inter / area_new.max(1e-6);
-                let ioa_old = inter / area_old.max(1e-6);
-                if iou >= RECENT_TRACK_IOU || ioa_new >= 0.55 || ioa_old >= 0.55 {
-                    return Some(old);
+        let new_move = self
+            .birth_centroid
+            .get(&tid)
+            .zip(self.last_centroid.get(&tid))
+            .map(|(b, l)| (l.0 - b.0, l.1 - b.1));
+        for zj in self.scan_zones(zi) {
+            self.recent_counted_tracks[zj]
+                .retain(|_, ent| now - ent.t <= RECENT_TRACK_TTL_SEC);
+            for (&old, ent) in &self.recent_counted_tracks[zj] {
+                if old == tid || live.contains(&old) || ent.group != group {
+                    continue;
+                }
+                if born.is_some_and(|b| b < ent.frame_idx) {
+                    continue;
+                }
+                let missed = self.frame_idx.saturating_sub(ent.frame_idx) as f64;
+                let mut candidates = [(ent.vx * missed, ent.vy * missed, 0.0f64); 2];
+                let mut n_cand = 1usize;
+                let dt_t = (now - ent.t).max(0.0);
+                // Project by wall-clock time across RTSP stalls where frame_idx advances by only 1-2.
+                if dt_t > 0.15 && dt_t <= RECENT_TRACK_TTL_SEC && ent.vx_sec.hypot(ent.vy_sec) > 20.0 {
+                    let opposite = new_move.is_some_and(|(ndx, ndy)| {
+                        ndx.hypot(ndy) >= 8.0 && (ndx * ent.vx_sec + ndy * ent.vy_sec) < 0.0
+                    });
+                    if !opposite {
+                        let eff_dt = dt_t.min(2.0);
+                        let pad = if dt_t >= 0.35 {
+                            0.20 * (ent.bbox[2] - ent.bbox[0]).max(ent.bbox[3] - ent.bbox[1])
+                        } else {
+                            0.0
+                        };
+                        candidates[1] = (ent.vx_sec * eff_dt, ent.vy_sec * eff_dt, pad);
+                        n_cand = 2;
+                    }
+                }
+                for &(dx, dy, pad) in &candidates[..n_cand] {
+                    let px1 = ent.bbox[0] + dx - pad;
+                    let py1 = ent.bbox[1] + dy - pad;
+                    let px2 = ent.bbox[2] + dx + pad;
+                    let py2 = ent.bbox[3] + dy + pad;
+                    if px1 <= pt.0 && pt.0 <= px2 && py1 <= pt.1 && pt.1 <= py2 {
+                        return Some((zj, old));
+                    }
+                    let ix1 = bbox[0].max(px1);
+                    let iy1 = bbox[1].max(py1);
+                    let ix2 = bbox[2].min(px2);
+                    let iy2 = bbox[3].min(py2);
+                    let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+                    if inter > 0.0 {
+                        let area_old = (px2 - px1).max(0.0) * (py2 - py1).max(0.0);
+                        let iou = inter / (area_new + area_old - inter).max(1e-6);
+                        let ioa_new = inter / area_new.max(1e-6);
+                        let ioa_old = inter / area_old.max(1e-6);
+                        if iou >= RECENT_TRACK_IOU || ioa_new >= 0.55 || ioa_old >= 0.55 {
+                            return Some((zj, old));
+                        }
+                    }
                 }
             }
         }
         None
     }
 
-    fn match_ghost(&self, zi: usize, tid: i64, live: &HashSet<i64>) -> Option<i64> {
-        let ghosts = &self.zone_ghost[zi];
+    fn match_ghost(&self, zi: usize, tid: i64, live: &HashSet<i64>) -> Option<(usize, i64)> {
         let born = *self.born_frame.get(&tid)?;
         let birth = *self.birth_centroid.get(&tid)?;
-        if ghosts.is_empty() {
-            return None;
-        }
+        let born_t = self.born_t.get(&tid).copied();
         let new_is_motor = self.resolved_class(tid, -1) == MOTOR_CLS;
         let new_dim = self
             .last_box
             .get(&tid)
             .map_or(0.0, |b| (b[2] - b[0]).max(b[3] - b[1]));
 
-        let mut best: Option<i64> = None;
+        let mut best: Option<(usize, i64)> = None;
         let mut best_d2 = f64::INFINITY;
-        for (&old, &(ox, oy)) in ghosts {
-            if old == tid || live.contains(&old) {
-                continue;
-            }
-            let old_seen = *self.last_seen_frame.get(&old).unwrap_or(&born);
-            if born <= old_seen {
-                continue;
-            }
-            let gap = born - old_seen;
-            if gap < 1 || gap > self.cfg.ghost_ttl_frames {
-                continue;
-            }
-            let old_is_motor = match self.counted_id_class[zi].get(&old) {
-                Some(lbl) => lbl == "motor",
-                None => self.resolved_class(old, -1) == MOTOR_CLS,
-            };
-            if new_is_motor != old_is_motor {
-                continue;
-            }
-            let radius = if new_is_motor {
-                self.cfg.ghost_radius_px
-            } else {
-                let old_dim = self
-                    .last_box
-                    .get(&old)
-                    .map_or(0.0, |b| (b[2] - b[0]).max(b[3] - b[1]));
-                self.cfg.ghost_radius_px.max(0.65 * old_dim.max(new_dim))
-            };
-            let (vx, vy) = *self.vel.get(&old).unwrap_or(&(0.0, 0.0));
-            if let (Some(&ns), Some(&nl)) = (self.birth_centroid.get(&tid), self.last_centroid.get(&tid)) {
-                let ndx = nl.0 - ns.0;
-                let ndy = nl.1 - ns.1;
-                if ndx.hypot(ndy) >= 8.0 && vx.hypot(vy) >= 1.0 && (ndx * vx + ndy * vy) < 0.0 {
+        for zj in self.scan_zones(zi) {
+            let ghosts = &self.zone_ghost[zj];
+            for (&old, &(ox, oy)) in ghosts {
+                if old == tid || live.contains(&old) {
                     continue;
                 }
-            }
-            let px = ox + vx * (gap as f64);
-            let py = oy + vy * (gap as f64);
-            let d2_last = (birth.0 - ox).powi(2) + (birth.1 - oy).powi(2);
-            let d2_pred = (birth.0 - px).powi(2) + (birth.1 - py).powi(2);
-            let d2 = d2_last.min(d2_pred);
-            if d2 <= radius * radius && d2 < best_d2 {
-                best = Some(old);
-                best_d2 = d2;
+                let old_seen = *self.last_seen_frame.get(&old).unwrap_or(&born);
+                if born <= old_seen {
+                    continue;
+                }
+                let gap = born - old_seen;
+                if gap < 1 || gap > self.ghost_ttl_for(old) {
+                    continue;
+                }
+                let old_is_motor = match self.counted_id_class[zj].get(&old) {
+                    Some(lbl) => lbl == "motor",
+                    None => self.resolved_class(old, -1) == MOTOR_CLS,
+                };
+                if new_is_motor != old_is_motor {
+                    continue;
+                }
+                let mut radius = if new_is_motor {
+                    self.cfg.ghost_radius_px
+                } else {
+                    let old_dim = self
+                        .last_box
+                        .get(&old)
+                        .map_or(0.0, |b| (b[2] - b[0]).max(b[3] - b[1]));
+                    self.cfg.ghost_radius_px.max(0.65 * old_dim.max(new_dim))
+                };
+                let (vx, vy) = *self.vel.get(&old).unwrap_or(&(0.0, 0.0));
+                if let (Some(&ns), Some(&nl)) = (self.birth_centroid.get(&tid), self.last_centroid.get(&tid)) {
+                    let ndx = nl.0 - ns.0;
+                    let ndy = nl.1 - ns.1;
+                    if ndx.hypot(ndy) >= 8.0 && vx.hypot(vy) >= 1.0 && (ndx * vx + ndy * vy) < 0.0 {
+                        continue;
+                    }
+                }
+                let px = ox + vx * (gap as f64);
+                let py = oy + vy * (gap as f64);
+                let d2_last = (birth.0 - ox).powi(2) + (birth.1 - oy).powi(2);
+                let d2_pred = (birth.0 - px).powi(2) + (birth.1 - py).powi(2);
+                let mut d2 = d2_last.min(d2_pred);
+                if let (Some(bt), Some(&ot), Some(&(vxs, vys))) =
+                    (born_t, self.last_seen_t.get(&old), self.vel_sec.get(&old))
+                {
+                    let dt_t = (bt - ot).max(0.0);
+                    if dt_t > 0.15 && dt_t <= 2.5 && vxs.hypot(vys) > 20.0 {
+                        let tpx = ox + vxs * dt_t;
+                        let tpy = oy + vys * dt_t;
+                        let d2_time = (birth.0 - tpx).powi(2) + (birth.1 - tpy).powi(2);
+                        d2 = d2.min(d2_time);
+                        if dt_t >= 0.35 {
+                            radius = radius.max(self.cfg.ghost_radius_px * 1.6);
+                        }
+                    }
+                }
+                if d2 <= radius * radius && d2 < best_d2 {
+                    best = Some((zj, old));
+                    best_d2 = d2;
+                }
             }
         }
         best
@@ -1065,8 +1259,20 @@ impl ZoneCounter {
     fn handover(&mut self, zi: usize, old: i64, new: i64, count_as_suppressed: bool) {
         let label = self.counted_id_class[zi].remove(&old);
         self.zone_ghost[zi].remove(&old);
+        if self.occluded_by_truck.remove(&old) {
+            self.occluded_by_truck.insert(new);
+        }
         self.counted[zi].insert(new);
         self.counted_track_zone.insert(new, zi);
+        if let Some(&ca) = self.counted_area.get(&old) {
+            self.counted_area.entry(new).or_insert(ca);
+        }
+        if let Some(&ba) = self.birth_area.get(&old) {
+            self.birth_area.entry(new).or_insert(ba);
+        }
+        if let Some(&by) = self.birth_y.get(&old) {
+            self.birth_y.entry(new).or_insert(by);
+        }
         if let Some(ref lbl) = label {
             self.counted_id_class[zi].insert(new, lbl.clone());
             if lbl == "mobil" {
@@ -1224,6 +1430,7 @@ impl ZoneCounter {
             _ => {}
         }
 
+        self.reattributed_count += 1;
         Some(CountEvent {
             zone: zi,
             zone_id: z.id.clone(),
@@ -1323,28 +1530,27 @@ impl ZoneCounter {
         group: &'static str,
         pt: (f64, f64),
         live: &HashSet<i64>,
-    ) -> Option<i64> {
-        let locks = &self.stationary_locks[zi];
-        if locks.is_empty() {
-            return None;
-        }
+    ) -> Option<(usize, i64)> {
         let born = self.born_frame.get(&tid).copied()?;
         let birth_pt = self.birth_centroid.get(&tid).copied().unwrap_or(pt);
         let birth_box = self.birth_box.get(&tid).copied();
-        for (&old_tid, lock) in locks {
-            if old_tid == tid || live.contains(&old_tid) || lock.group != group {
-                continue;
-            }
-            if born <= lock.last_seen_frame {
-                continue;
-            }
-            let [bx1, by1, bx2, by2] = lock.bbox;
-            let inside_lock =
-                bx1 <= birth_pt.0 && birth_pt.0 <= bx2 && by1 <= birth_pt.1 && birth_pt.1 <= by2;
-            let iou_match = birth_box
-                .is_some_and(|bb| bbox_iou_f64(bb, lock.bbox) >= self.cfg.stationary_lock_iou);
-            if inside_lock || iou_match {
-                return Some(old_tid);
+        for zj in self.scan_zones(zi) {
+            let locks = &self.stationary_locks[zj];
+            for (&old_tid, lock) in locks {
+                if old_tid == tid || live.contains(&old_tid) || lock.group != group {
+                    continue;
+                }
+                if born <= lock.last_seen_frame {
+                    continue;
+                }
+                let [bx1, by1, bx2, by2] = lock.bbox;
+                let inside_lock =
+                    bx1 <= birth_pt.0 && birth_pt.0 <= bx2 && by1 <= birth_pt.1 && birth_pt.1 <= by2;
+                let iou_match = birth_box
+                    .is_some_and(|bb| bbox_iou_f64(bb, lock.bbox) >= self.cfg.stationary_lock_iou);
+                if inside_lock || iou_match {
+                    return Some((zj, old_tid));
+                }
             }
         }
         None
@@ -1424,6 +1630,7 @@ impl ZoneCounter {
             return None;
         }
         let (ux, uy) = (dx / norm, dy / norm);
+        let ov_cos_thr = self.cfg.overtake_max_angle_deg.to_radians().cos();
         let mut best_zj: Option<usize> = None;
         let mut best_score: Option<(f64, f64)> = None;
         for (zj, z) in self.zones.iter().enumerate() {
@@ -1438,12 +1645,12 @@ impl ZoneCounter {
                 .iter()
                 .map(|&(vx, vy)| ux * vx + uy * vy)
                 .fold(f64::NEG_INFINITY, f64::max);
-            if cos_align < z.cos_thr {
+            if cos_align < z.cos_thr.max(ov_cos_thr) {
                 continue;
             }
             let dist_to_poly = point_to_polygon_distance(pt, &z.polygon);
             if let Some(max_d) = self.cfg.overtake_max_dist_px {
-                if dist_to_poly > max_d {
+                if dist_to_poly > max_d * lin_scale {
                     continue;
                 }
             }
@@ -1458,6 +1665,7 @@ impl ZoneCounter {
         best_zj
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_counted_in_zone(
         &mut self,
         zi: usize,
@@ -1466,11 +1674,27 @@ impl ZoneCounter {
         conf: f32,
         pt: (f64, f64),
         bbox: [f64; 4],
-        in_zone: bool,
+        area: f64,
+        in_any_zone: bool,
+        frames_since_in_zone: usize,
         now_sec: f64,
         events: &mut Vec<CountEvent>,
     ) {
-        if !(self.counted_id_class[zi].contains_key(&tid) && in_zone) {
+        if !self.counted_id_class[zi].contains_key(&tid) {
+            return;
+        }
+        if !in_any_zone {
+            let can_reattrib = frames_since_in_zone <= 30
+                && self
+                    .counted_area
+                    .get(&tid)
+                    .is_some_and(|&ca| ca > 0.0 && area > 1.25 * ca);
+            if can_reattrib {
+                let rc = self.resolved_class(tid, cls);
+                if let Some(re) = self.reattribute(zi, tid, rc, conf, pt.0, pt.1, now_sec) {
+                    events.push(re);
+                }
+            }
             return;
         }
         self.zone_ghost[zi].insert(tid, pt);
@@ -1506,7 +1730,7 @@ impl ZoneCounter {
         g: &DetGeom,
         sx: f64,
         sy: f64,
-        ghost: Option<i64>,
+        ghost: Option<(usize, i64)>,
         live: &HashSet<i64>,
         truck_boxes: &[(usize, [f64; 4], i64)],
         dedup_r2: f64,
@@ -1580,29 +1804,35 @@ impl ZoneCounter {
             return AcceptOutcome::Suppressed;
         }
 
-        if let Some(gh) = ghost {
-            self.handover(zi, gh, tid, false);
+        if let Some((gh_zi, gh)) = ghost {
+            self.handover(gh_zi, gh, tid, false);
             return AcceptOutcome::Handover;
         }
 
-        if self.match_live_counted_overlap(zi, tid, group, g.bbox, live) {
-            self.counted[zi].insert(tid);
-            self.counted_track_zone.insert(tid, zi);
-            self.suppressed += 1;
-            self.suppressed_live_overlap += 1;
-            return AcceptOutcome::Suppressed;
+        match self.match_live_counted_overlap(zi, tid, group, g.bbox, g.lin_scale, live) {
+            OverlapDecision::Defer => return AcceptOutcome::Deferred,
+            OverlapDecision::Suppress => {
+                self.counted[zi].insert(tid);
+                self.counted_track_zone.insert(tid, zi);
+                self.suppressed += 1;
+                self.suppressed_live_overlap += 1;
+                return AcceptOutcome::Suppressed;
+            }
+            OverlapDecision::None => {}
         }
 
-        if let Some(dup_old) =
+        if let Some((dup_zi, dup_old)) =
             self.match_vanished_track(zi, tid, group, g.bbox, g.pt, live, now_sec)
         {
-            self.handover(zi, dup_old, tid, true);
+            self.handover(dup_zi, dup_old, tid, true);
             return AcceptOutcome::Handover;
         }
 
         self.counted[zi].insert(tid);
         self.counted_track_zone.insert(tid, zi);
         self.counted_id_class[zi].insert(tid, label.clone());
+        self.counted_area.insert(tid, g.area);
+        self.zone_ghost[zi].insert(tid, g.pt);
         self.recent[zi].push_back((now_sec, g.pt.0, g.pt.1, group));
         self.record_counted_track(zi, tid, group, g.bbox, now_sec);
         self.total += 1;
@@ -1634,10 +1864,85 @@ impl ZoneCounter {
         AcceptOutcome::Accepted
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn try_cross_zone_overtake(
+        &mut self,
+        g: &DetGeom,
+        odx: f64,
+        ody: f64,
+        rejected_zis: &HashSet<usize>,
+        live: &HashSet<i64>,
+        truck_boxes: &[(usize, [f64; 4], i64)],
+        dedup_r2: f64,
+        now_sec: f64,
+        events: &mut Vec<CountEvent>,
+    ) -> bool {
+        let tid = g.tid;
+        let min_ov_disp =
+            self.cfg.min_displacement_px * self.cfg.overtake_min_disp_mult * g.lin_scale;
+        if odx.hypot(ody) < min_ov_disp {
+            return false;
+        }
+        let step_ok = g
+            .prev
+            .is_none_or(|p| (g.pt.0 - p.0) * odx + (g.pt.1 - p.1) * ody > 0.0);
+        if !step_ok {
+            return false;
+        }
+        let Some(best_zj) =
+            self.find_overtake_zone(tid, g.pt, odx, ody, rejected_zis, g.lin_scale)
+        else {
+            return false;
+        };
+        let rc_pre = self.resolved_class(tid, g.cls);
+        let grp_pre = Self::class_group_from_label(class_label(rc_pre));
+        if let Some((lock_zi, lock_old)) =
+            self.match_stationary_lock(best_zj, tid, grp_pre, g.pt, live)
+            && let Some(lock) = self.stationary_locks[lock_zi].remove(&lock_old)
+        {
+            self.handover(lock_zi, lock_old, tid, true);
+            if lock.label == class_label(CAR_CLS) {
+                self.car_lock_latched.insert(tid);
+            }
+            self.counted_id_class[lock_zi].insert(tid, lock.label);
+            return true;
+        }
+        let ghost_ov = self.match_ghost(best_zj, tid, live);
+        let (sx_ov, sy_ov) = ghost_ov
+            .and_then(|(_, gh)| self.start.get(&gh).copied())
+            .or_else(|| self.start.get(&tid).copied())
+            .unwrap_or(g.pt);
+        let ov_outcome = self.try_accept_count(
+            best_zj,
+            g,
+            sx_ov,
+            sy_ov,
+            ghost_ov,
+            live,
+            truck_boxes,
+            dedup_r2,
+            now_sec,
+            events,
+        );
+        if ov_outcome == AcceptOutcome::Accepted {
+            self.overtake_count += 1;
+        }
+        ov_outcome != AcceptOutcome::Deferred
+    }
+
     fn prune_stale_tracks(&mut self) {
+        let occ_ttl = self.occlusion_ghost_ttl();
         let ghost_cutoff = self.frame_idx.saturating_sub(self.cfg.ghost_ttl_frames);
+        let occ_cutoff = self.frame_idx.saturating_sub(occ_ttl);
         for ghosts in &mut self.zone_ghost {
-            ghosts.retain(|old, _| *self.last_seen_frame.get(old).unwrap_or(&0) >= ghost_cutoff);
+            ghosts.retain(|old, _| {
+                let cutoff = if self.occluded_by_truck.contains(old) {
+                    occ_cutoff
+                } else {
+                    ghost_cutoff
+                };
+                *self.last_seen_frame.get(old).unwrap_or(&0) >= cutoff
+            });
         }
         if let Some(now) = self.last_now {
             for recent in &mut self.recent_counted_tracks {
@@ -1653,7 +1958,7 @@ impl ZoneCounter {
         if !self.frame_idx.is_multiple_of(100) {
             return;
         }
-        let max_keep = self.cfg.max_stale_frames.max(self.cfg.ghost_ttl_frames * 3);
+        let max_keep = self.cfg.max_stale_frames.max(occ_ttl.max(self.cfg.ghost_ttl_frames) * 3);
         let stale_cutoff = self.frame_idx.saturating_sub(max_keep);
         let stale_tids: Vec<i64> = self
             .last_seen_frame
@@ -1664,6 +1969,7 @@ impl ZoneCounter {
             self.class_hist.remove(&tid);
             self.prev.remove(&tid);
             self.vel.remove(&tid);
+            self.vel_sec.remove(&tid);
             self.last_valid_dir.remove(&tid);
             self.last_box.remove(&tid);
             self.start.remove(&tid);
@@ -1677,11 +1983,18 @@ impl ZoneCounter {
             self.age.remove(&tid);
             self.missing.remove(&tid);
             self.born_frame.remove(&tid);
+            self.born_t.remove(&tid);
             self.birth_centroid.remove(&tid);
             self.birth_box.remove(&tid);
+            self.birth_area.remove(&tid);
+            self.birth_y.remove(&tid);
             self.last_seen_frame.remove(&tid);
+            self.last_seen_t.remove(&tid);
             self.last_centroid.remove(&tid);
             self.counted_track_zone.remove(&tid);
+            self.counted_area.remove(&tid);
+            self.frames_since_in_zone.remove(&tid);
+            self.occluded_by_truck.remove(&tid);
             self.pos_hist.remove(&tid);
             self.motion_state.remove(&tid);
             self.stop_streak.remove(&tid);
@@ -1751,6 +2064,7 @@ impl ZoneCounter {
 
             let prev = self.prev.get(&tid).copied();
             let prev_seen = self.last_seen_frame.get(&tid).copied();
+            let prev_seen_t = self.last_seen_t.get(&tid).copied();
             self.prev.insert(tid, pt);
             self.last_box.insert(tid, bbox);
             if let (Some(p), Some(ps)) = (prev, prev_seen) {
@@ -1758,6 +2072,20 @@ impl ZoneCounter {
                 let sdx = pt.0 - p.0;
                 let sdy = pt.1 - p.1;
                 self.vel.insert(tid, (sdx / dt_f, sdy / dt_f));
+                if let Some(pt_t) = prev_seen_t {
+                    let dt_t = now_sec - pt_t;
+                    if (0.015..=0.35).contains(&dt_t) {
+                        let ivx = sdx / dt_t;
+                        let ivy = sdy / dt_t;
+                        self.vel_sec
+                            .entry(tid)
+                            .and_modify(|v| {
+                                v.0 = 0.5 * v.0 + 0.5 * ivx;
+                                v.1 = 0.5 * v.1 + 0.5 * ivy;
+                            })
+                            .or_insert((ivx, ivy));
+                    }
+                }
                 if sdx.hypot(sdy) >= 2.0 {
                     self.last_valid_dir.insert(tid, (sdx, sdy));
                 }
@@ -1768,10 +2096,14 @@ impl ZoneCounter {
             self.start.entry(tid).or_insert(pt);
             if !self.born_frame.contains_key(&tid) {
                 self.born_frame.insert(tid, self.frame_idx);
+                self.born_t.insert(tid, now_sec);
                 self.birth_centroid.insert(tid, pt);
                 self.birth_box.insert(tid, bbox);
+                self.birth_area.insert(tid, area);
+                self.birth_y.insert(tid, bottom_pt.1);
             }
             self.last_seen_frame.insert(tid, self.frame_idx);
+            self.last_seen_t.insert(tid, now_sec);
             self.last_centroid.insert(tid, pt);
             *self.age.entry(tid).or_insert(0) += 1;
 
@@ -1779,12 +2111,13 @@ impl ZoneCounter {
             self.update_track_motion(tid, pt, prev, prev_seen, lin_scale);
 
             let fc = self.first_cls.entry(tid).or_default();
-            if fc.len() < 2 {
+            if fc.len() < 2 && !(cls == CAR_CLS && td.det.reclassified) {
                 fc.push(cls);
             }
             let fc_first_is_car = fc.first() == Some(&CAR_CLS);
             let fc_has_truck = fc.iter().any(|&c| is_truck_cls(c));
 
+            let is_demoted = td.det.demoted_car || td.det.reclassified;
             self.missing.remove(&tid);
             {
                 let h = self
@@ -1794,7 +2127,7 @@ impl ZoneCounter {
                 if h.len() == self.cfg.class_window {
                     h.pop_front();
                 }
-                h.push_back((cls, conf));
+                h.push_back((cls, conf, area, is_demoted));
             }
 
             let eff_area = if td.det.effective_truck_min_area > 0.0 {
@@ -1806,10 +2139,21 @@ impl ZoneCounter {
                 td.det.effective_truck_min_height as f64
             } else if self.cfg.truck_min_height_ratio > 0.0 {
                 (self.frame_height * self.cfg.truck_min_height_ratio)
-                    * self.perspective_scale(bottom_pt.1)
+                    * self.linear_perspective_scale(bottom_pt.1)
             } else {
                 0.0
             };
+
+            let approaching = self
+                .birth_y
+                .get(&tid)
+                .zip(self.birth_area.get(&tid))
+                .is_some_and(|(&by, &ba)| bottom_pt.1 > by && ba > 0.0 && area >= 1.4 * ba);
+            let born_far = self
+                .birth_y
+                .get(&tid)
+                .zip(self.zone_y_mid)
+                .is_some_and(|(&by, y_mid)| by < y_mid);
 
             if is_truck_cls(cls) {
                 self.last_truck_cls.insert(tid, cls);
@@ -1834,8 +2178,14 @@ impl ZoneCounter {
                     0
                 };
                 self.consec_fast_truck.insert(tid, cft);
-                if cvt >= self.cfg.truck_confirm_frames || cft >= TRUCK_FAST_TRACK_FRAMES {
-                    if !self.car_lock_latched.contains(&tid) || conf >= 0.55 {
+                if cvt >= self.cfg.truck_confirm_frames
+                    || cft >= TRUCK_FAST_TRACK_FRAMES
+                    || (approaching && cvt >= 3)
+                {
+                    if !self.car_lock_latched.contains(&tid)
+                        || conf >= 0.55
+                        || (approaching && born_far)
+                    {
                         self.car_lock_latched.remove(&tid);
                         self.truck_lock_latched.insert(tid);
                     }
@@ -1846,15 +2196,28 @@ impl ZoneCounter {
             }
 
             let track_age = self.age.get(&tid).copied().unwrap_or(0);
-            let car_count = self
-                .class_hist
-                .get(&tid)
-                .map_or(0, |h| h.iter().filter(|&&(c, _)| c == CAR_CLS).count());
+            let car_count = self.class_hist.get(&tid).map_or(0, |h| {
+                h.iter()
+                    .filter(|&&(c, _, _, dem)| c == CAR_CLS && !dem)
+                    .count()
+            });
             if !self.truck_lock_latched.contains(&tid)
+                && !td.det.reclassified
                 && ((fc_first_is_car && track_age >= 2)
                     || (!fc_has_truck && car_count >= self.cfg.car_lock_frames))
             {
                 self.car_lock_latched.insert(tid);
+            }
+
+            if self.counted_track_zone.contains_key(&tid) {
+                let occ = truck_boxes.iter().any(|&(j, tb, t_tid)| {
+                    j != i
+                        && t_tid != tid
+                        && (box_ioa_f64(bbox, tb) > 0.25 || bbox_iou_f64(bbox, tb) > 0.10)
+                });
+                if occ {
+                    self.occluded_by_truck.insert(tid);
+                }
             }
 
             for z in &self.zones {
@@ -1873,6 +2236,7 @@ impl ZoneCounter {
                 bbox,
                 w_box,
                 h_box,
+                area,
                 conf,
                 prev,
                 lin_scale,
@@ -1891,6 +2255,16 @@ impl ZoneCounter {
                 continue;
             }
 
+            let in_any_zone = self.zones.iter().any(|z| {
+                point_in_polygon(g.pt, &z.polygon) || point_in_polygon(g.bottom_pt, &z.polygon)
+            });
+            let fsiz = if in_any_zone {
+                0
+            } else {
+                self.frames_since_in_zone.get(&tid).copied().unwrap_or(0) + 1
+            };
+            self.frames_since_in_zone.insert(tid, fsiz);
+
             let claimed_zi = if self.single_count_per_track {
                 self.counted_track_zone.get(&tid).copied()
             } else {
@@ -1898,12 +2272,23 @@ impl ZoneCounter {
             };
             if let Some(zi) = claimed_zi {
                 if zi < self.zones.len() {
-                    let in_zone = point_in_polygon(g.pt, &self.zones[zi].polygon)
-                        || point_in_polygon(g.bottom_pt, &self.zones[zi].polygon);
                     self.handle_counted_in_zone(
-                        zi, tid, g.cls, g.conf, g.pt, g.bbox, in_zone, now_sec, &mut events,
+                        zi, tid, g.cls, g.conf, g.pt, g.bbox, g.area, in_any_zone, fsiz, now_sec,
+                        &mut events,
                     );
                 }
+                continue;
+            }
+
+            let (sx0, sy0) = self.start.get(&tid).copied().unwrap_or(g.pt);
+            let total_disp = (g.pt.0 - sx0).hypot(g.pt.1 - sy0);
+            let min_disp_thr = self.cfg.min_displacement_px * g.lin_scale;
+            let req_age = if g.conf < 0.40 && total_disp < 2.0 * min_disp_thr {
+                self.cfg.min_track_frames.max(4)
+            } else {
+                self.cfg.min_track_frames
+            };
+            if track_age < req_age {
                 continue;
             }
 
@@ -1918,7 +2303,8 @@ impl ZoneCounter {
                     || point_in_polygon(g.bottom_pt, &self.zones[zi].polygon);
                 if self.counted[zi].contains(&tid) {
                     self.handle_counted_in_zone(
-                        zi, tid, g.cls, g.conf, g.pt, g.bbox, in_zone, now_sec, &mut events,
+                        zi, tid, g.cls, g.conf, g.pt, g.bbox, g.area, in_any_zone, fsiz, now_sec,
+                        &mut events,
                     );
                     if self.single_count_per_track {
                         matched = true;
@@ -1937,15 +2323,15 @@ impl ZoneCounter {
                 if self.is_stop_and_go() {
                     let rc_pre = self.resolved_class(tid, g.cls);
                     let grp_pre = Self::class_group_from_label(class_label(rc_pre));
-                    if let Some(lock_old) =
+                    if let Some((lock_zi, lock_old)) =
                         self.match_stationary_lock(zi, tid, grp_pre, g.pt, &live)
                     {
-                        if let Some(lock) = self.stationary_locks[zi].remove(&lock_old) {
-                            self.handover(zi, lock_old, tid, true);
+                        if let Some(lock) = self.stationary_locks[lock_zi].remove(&lock_old) {
+                            self.handover(lock_zi, lock_old, tid, true);
                             if lock.label == class_label(CAR_CLS) {
                                 self.car_lock_latched.insert(tid);
                             }
-                            self.counted_id_class[zi].insert(tid, lock.label);
+                            self.counted_id_class[lock_zi].insert(tid, lock.label);
                             if self.single_count_per_track {
                                 matched = true;
                                 break;
@@ -1957,7 +2343,7 @@ impl ZoneCounter {
 
                 let ghost = self.match_ghost(zi, tid, &live);
                 let (sx, sy) = ghost
-                    .and_then(|gh| self.start.get(&gh).copied())
+                    .and_then(|(_, gh)| self.start.get(&gh).copied())
                     .or_else(|| self.start.get(&tid).copied())
                     .unwrap_or(g.pt);
 
@@ -2020,36 +2406,20 @@ impl ZoneCounter {
                 && dir_rejected
                 && !matched
                 && !self.counted_track_zone.contains_key(&tid)
+                && track_age >= self.cfg.overtake_min_frames
+                && let Some((odx, ody)) = overtake_vec
             {
-                if let Some((odx, ody)) = overtake_vec {
-                    if let Some(best_zj) = self.find_overtake_zone(
-                        tid,
-                        g.pt,
-                        odx,
-                        ody,
-                        &rejected_zis,
-                        g.lin_scale,
-                    ) {
-                        let ghost_ov = self.match_ghost(best_zj, tid, &live);
-                        let (sx_ov, sy_ov) = ghost_ov
-                            .and_then(|gh| self.start.get(&gh).copied())
-                            .or_else(|| self.start.get(&tid).copied())
-                            .unwrap_or(g.pt);
-                        self.try_accept_count(
-                            best_zj,
-                            g,
-                            sx_ov,
-                            sy_ov,
-                            ghost_ov,
-                            &live,
-                            &truck_boxes,
-                            dedup_r2,
-                            now_sec,
-                            &mut events,
-                        );
-                        matched = true;
-                    }
-                }
+                matched = self.try_cross_zone_overtake(
+                    g,
+                    odx,
+                    ody,
+                    &rejected_zis,
+                    &live,
+                    &truck_boxes,
+                    dedup_r2,
+                    now_sec,
+                    &mut events,
+                );
             }
 
             if dir_rejected && !matched {
@@ -2428,5 +2798,370 @@ mod tests {
             zc.update(&[], f as f64 * 0.1, false);
         }
         assert!(zc.stationary_locks[0].is_empty());
+    }
+
+    fn td_flags(
+        tid: i64,
+        xyxy: [f32; 4],
+        cls: i64,
+        raw_cls: i64,
+        conf: f32,
+        reclassified: bool,
+        demoted_car: bool,
+        perspective_truck: bool,
+    ) -> TrackedDetection {
+        let mut det = Detection::new(xyxy, conf, cls);
+        det.raw_class_id = raw_cls;
+        det.reclassified = reclassified;
+        det.demoted_car = demoted_car;
+        det.perspective_truck = perspective_truck;
+        TrackedDetection { det, tracker_id: tid }
+    }
+
+    #[test]
+    fn test_overtake_id_switch_no_double_count() {
+        let zones = vec![
+            make_zone("z0", "Lajur Naik", "up", vec![[0, 0], [400, 0], [400, 600], [0, 600]]),
+            make_zone("z1", "Lajur Turun", "down", vec![[400, 0], [800, 0], [800, 600], [400, 600]]),
+        ];
+        let mut cfg = stop_and_go_cfg();
+        cfg.overtake_min_frames = 4;
+        cfg.overtake_max_dist_px = Some(150.0);
+        let mut zc = ZoneCounter::new(&zones, cfg);
+
+        for f in 0..5 {
+            let y = 100.0 + (f as f32) * 20.0;
+            zc.update(&[td(10, [300.0, y, 380.0, y + 90.0], CAR_CLS, 0.9)], f as f64 * 0.1, false);
+        }
+        assert_eq!(zc.total, 1);
+        assert_eq!(zc.overtake_count, 1);
+
+        // Drop 2 frames, then respawn with new ID inside z0 heading down -> ghost handover.
+        zc.update(&[], 0.5, false);
+        zc.update(&[], 0.6, false);
+        for f in 7..12 {
+            let y = 210.0 + ((f - 7) as f32) * 20.0;
+            zc.update(&[td(11, [300.0, y, 380.0, y + 90.0], CAR_CLS, 0.9)], f as f64 * 0.1, false);
+        }
+        assert_eq!(zc.total, 1);
+        assert_eq!(zc.ghost_handovers, 1);
+    }
+
+    #[test]
+    fn test_cross_zone_duplicate_box_suppressed() {
+        let zones = vec![
+            make_zone("z0", "Lajur Naik", "up", vec![[0, 0], [400, 0], [400, 600], [0, 600]]),
+            make_zone("z1", "Lajur Turun", "down", vec![[400, 0], [800, 0], [800, 600], [400, 600]]),
+        ];
+        let mut zc = ZoneCounter::new(&zones, stop_and_go_cfg());
+
+        for f in 0..5 {
+            let y = 100.0 + (f as f32) * 18.0;
+            zc.update(&[td(1, [420.0, y, 520.0, y + 90.0], CAR_CLS, 0.9)], f as f64 * 0.1, false);
+        }
+        assert_eq!(zc.total, 1);
+
+        // Duplicate live box straddling z0 with same velocity -> suppressed globally via z1.
+        for f in 5..9 {
+            let y = 100.0 + (f as f32) * 18.0;
+            zc.update(
+                &[
+                    td(1, [420.0, y, 520.0, y + 90.0], CAR_CLS, 0.9),
+                    td(2, [422.0, y + 2.0, 522.0, y + 92.0], CAR_CLS, 0.85),
+                ],
+                f as f64 * 0.1,
+                false,
+            );
+        }
+        assert_eq!(zc.total, 1);
+        assert!(zc.suppressed_live_overlap >= 1);
+    }
+
+    #[test]
+    fn test_overtake_two_frame_jump_rejected() {
+        let zones = vec![
+            make_zone("z0", "Lajur Naik", "up", vec![[0, 0], [400, 0], [400, 600], [0, 600]]),
+            make_zone("z1", "Lajur Turun", "down", vec![[400, 0], [800, 0], [800, 600], [400, 600]]),
+        ];
+        let mut cfg = stop_and_go_cfg();
+        cfg.min_track_frames = 2;
+        cfg.overtake_min_frames = 4;
+        let mut zc = ZoneCounter::new(&zones, cfg);
+
+        // Only 2 frames (jump down) -> below overtake_min_frames=4.
+        zc.update(&[td(50, [300.0, 100.0, 380.0, 190.0], CAR_CLS, 0.9)], 0.0, false);
+        zc.update(&[td(50, [300.0, 160.0, 380.0, 250.0], CAR_CLS, 0.9)], 0.1, false);
+        assert_eq!(zc.total, 0);
+        assert_eq!(zc.overtake_count, 0);
+    }
+
+    #[test]
+    fn test_far_to_near_truck_promotion_breaks_poison() {
+        let zones = vec![make_zone("z1", "Utama", "down", vec![[0, 0], [800, 0], [800, 720], [0, 720]])];
+        let mut cfg = ZoneCounterConfig::default();
+        cfg.min_track_frames = 2;
+        cfg.truck_promote_area = 15000.0;
+        cfg.truck_min_height_ratio = 0.06;
+        let mut zc = ZoneCounter::new(&zones, cfg);
+
+        // Far frames reclassified TRUCK->CAR: must not poison first_cls or car_lock_latched.
+        zc.update(&[td_flags(1, [100.0, 100.0, 180.0, 170.0], CAR_CLS, 7, 0.70, true, false, false)], 0.0, false);
+        zc.update(&[td_flags(1, [100.0, 125.0, 180.0, 195.0], CAR_CLS, 7, 0.70, true, false, false)], 0.1, false);
+        assert!(!zc.car_lock_latched.contains(&1));
+
+        // Approaches into near field as valid TRUCK for 3 consecutive frames.
+        for (i, y) in [240.0f32, 280.0, 320.0].into_iter().enumerate() {
+            zc.update(
+                &[td_flags(1, [100.0, y, 250.0, y + 150.0], 7, 7, 0.80, false, false, true)],
+                0.2 + i as f64 * 0.1,
+                false,
+            );
+        }
+        assert!(zc.truck_lock_latched.contains(&1));
+        assert_eq!(zc.class_counts().truk, 1);
+        assert_eq!(zc.class_counts().mobil, 0);
+    }
+
+    #[test]
+    fn test_far_to_near_car_promotion_ignores_demoted_motor() {
+        let zones = vec![make_zone("z1", "Utama", "down", vec![[0, 0], [800, 0], [800, 720], [0, 720]])];
+        let mut cfg = ZoneCounterConfig::default();
+        cfg.min_track_frames = 3;
+        let mut zc = ZoneCounter::new(&zones, cfg);
+
+        // 3 far frames demoted CAR->MOTOR: must not latch motor_lock_frames.
+        for i in 0..3 {
+            let y = 80.0 + i as f32 * 15.0;
+            zc.update(
+                &[td_flags(2, [100.0, y, 150.0, y + 50.0], MOTOR_CLS, CAR_CLS, 0.75, false, true, false)],
+                i as f64 * 0.1,
+                false,
+            );
+        }
+        assert_eq!(zc.class_counts().motor, 1);
+
+        // 3 larger near frames as CAR -> area weight + 0.45 penalty flips to mobil.
+        for i in 0..3 {
+            let y = 220.0 + i as f32 * 20.0;
+            zc.update(
+                &[td_flags(2, [100.0, y, 220.0, y + 100.0], CAR_CLS, CAR_CLS, 0.85, false, false, false)],
+                0.3 + i as f64 * 0.1,
+                false,
+            );
+        }
+        assert_eq!(zc.resolved_class(2, MOTOR_CLS), CAR_CLS);
+        assert_eq!(zc.class_counts().mobil, 1);
+        assert_eq!(zc.class_counts().motor, 0);
+        assert_eq!(zc.reattributed_count, 1);
+    }
+
+    #[test]
+    fn test_post_zone_near_field_reattribution() {
+        let zones = vec![make_zone("z1", "Utama", "down", vec![[0, 100], [800, 100], [800, 320], [0, 320]])];
+        let mut cfg = ZoneCounterConfig::default();
+        cfg.min_track_frames = 2;
+        let mut zc = ZoneCounter::new(&zones, cfg);
+
+        // Counted inside zone as mobil (area 6400).
+        zc.update(&[td(3, [100.0, 140.0, 180.0, 220.0], CAR_CLS, 0.75)], 0.0, false);
+        zc.update(&[td(3, [100.0, 180.0, 180.0, 260.0], CAR_CLS, 0.75)], 0.1, false);
+        assert_eq!(zc.class_counts().mobil, 1);
+        let in_zone_ghost = zc.zone_ghost[0].get(&3).copied();
+
+        // Exits zone and grows > 1.25x counted_area as TRUCK -> reattributes without moving ghost.
+        for i in 0..4 {
+            let y = 380.0 + i as f32 * 25.0;
+            zc.update(
+                &[td_flags(3, [100.0, y, 260.0, y + 160.0], 7, 7, 0.90, false, false, true)],
+                0.2 + i as f64 * 0.1,
+                false,
+            );
+        }
+        assert_eq!(zc.class_counts().truk, 1);
+        assert_eq!(zc.class_counts().mobil, 0);
+        assert_eq!(zc.reattributed_count, 1);
+        assert_eq!(zc.zone_ghost[0].get(&3).copied(), in_zone_ghost);
+    }
+
+    #[test]
+    fn test_velocity_aware_overlap_passing_slow_bus() {
+        let zones = vec![make_zone("z1", "Utara", "down", vec![[0, 0], [800, 0], [800, 800], [0, 800]])];
+        let mut cfg = stop_and_go_cfg();
+        cfg.cabin_rel_speed_px = 3.0;
+        let mut zc = ZoneCounter::new(&zones, cfg);
+
+        // Bus counted moving slowly (2 px/frame).
+        zc.update(&[td(1, [200.0, 200.0, 380.0, 460.0], 5, 0.9)], 0.0, false);
+        for f in 1..6 {
+            let by = 200.0 + f as f32 * 10.0;
+            zc.update(&[td(1, [200.0, by, 380.0, by + 260.0], 5, 0.9)], f as f64 * 0.1, false);
+        }
+        assert_eq!(zc.class_counts().truk, 1);
+
+        // Fast car passes with high relative speed (20 px/frame) overlapping bus -> counts.
+        for f in 6..10 {
+            let by = 200.0 + f as f32 * 10.0;
+            let cy = 220.0 + (f - 6) as f32 * 22.0;
+            zc.update(
+                &[
+                    td(1, [200.0, by, 380.0, by + 260.0], 5, 0.9),
+                    td(2, [310.0, cy, 430.0, cy + 120.0], CAR_CLS, 0.9),
+                ],
+                f as f64 * 0.1,
+                false,
+            );
+        }
+        assert_eq!(zc.class_counts().mobil, 1);
+        assert_eq!(zc.suppressed_live_overlap, 0);
+
+        // Overlapping box with ioa_new_in_old >= 0.60 and iou < 0.50:
+        // settled co-moving suppresses; uncertain velocity (age < 2 or near-stationary) defers.
+        let live: HashSet<i64> = [1, 3].into_iter().collect();
+        let bus_box = zc.last_box[&1];
+        let ov_box = [290.0, bus_box[1] + 10.0, 410.0, bus_box[1] + 130.0];
+        zc.vel.insert(1, (0.0, 10.0));
+        zc.vel.insert(3, (0.0, 10.0));
+        zc.age.insert(3, 5);
+        assert_eq!(
+            zc.match_live_counted_overlap(0, 3, "non_motor", ov_box, 1.0, &live),
+            OverlapDecision::Suppress
+        );
+        zc.age.insert(3, 1);
+        assert_eq!(
+            zc.match_live_counted_overlap(0, 3, "non_motor", ov_box, 1.0, &live),
+            OverlapDecision::Defer
+        );
+        zc.age.insert(3, 5);
+        zc.vel.insert(1, (0.0, 0.2));
+        zc.vel.insert(3, (0.0, 0.2));
+        assert_eq!(
+            zc.match_live_counted_overlap(0, 3, "non_motor", ov_box, 1.0, &live),
+            OverlapDecision::Defer
+        );
+    }
+
+    #[test]
+    fn test_truck_occlusion_22_frame_ghost_handover() {
+        let zones = vec![make_zone("z1", "Utara", "down", vec![[0, 0], [800, 0], [800, 800], [0, 800]])];
+        let mut cfg = stop_and_go_cfg();
+        cfg.ghost_ttl_frames = 12;
+        cfg.occlusion_ghost_ttl_mult = 2.5;
+        let mut zc = ZoneCounter::new(&zones, cfg);
+
+        // Car tid=1 counted driving down.
+        for f in 0..4 {
+            let y = 100.0 + f as f32 * 15.0;
+            zc.update(&[td(1, [200.0, y, 280.0, y + 80.0], CAR_CLS, 0.9)], f as f64 * 0.1, false);
+        }
+        assert_eq!(zc.total, 1);
+
+        // Truck overlaps counted car -> marks occluded_by_truck.
+        zc.update(
+            &[
+                td(1, [200.0, 160.0, 280.0, 240.0], CAR_CLS, 0.9),
+                td(50, [180.0, 120.0, 380.0, 320.0], 7, 0.9),
+            ],
+            0.4,
+            false,
+        );
+        assert!(zc.occluded_by_truck.contains(&1));
+
+        // Occluded for 22 frames (beyond normal TTL=12, within extended TTL=30).
+        for f in 5..27 {
+            zc.update(&[td(50, [180.0, 120.0, 380.0, 320.0], 7, 0.9)], f as f64 * 0.1, false);
+        }
+
+        // Reappears with new ID near last seen centroid -> ghost handover.
+        for f in 27..31 {
+            let y = 175.0 + (f - 27) as f32 * 15.0;
+            zc.update(&[td(2, [202.0, y, 282.0, y + 80.0], CAR_CLS, 0.9)], f as f64 * 0.1, false);
+        }
+        assert_eq!(zc.total, 1);
+        assert_eq!(zc.ghost_handovers, 1);
+    }
+
+    #[test]
+    fn test_rtsp_stall_time_based_ghost_handover() {
+        let zones = vec![make_zone("z1", "Bumiayu", "up-right", vec![[0, 0], [1000, 0], [1000, 700], [0, 700]])];
+        let mut zc = ZoneCounter::new(&zones, stop_and_go_cfg());
+
+        // Scooter tid=1 moves up-right at ~250 px/s (+10, -8 px per 0.04s frame) and gets counted.
+        for f in 0..5 {
+            let x = 100.0 + f as f32 * 10.0;
+            let y = 500.0 - f as f32 * 8.0;
+            zc.update(&[td(1, [x, y, x + 60.0, y + 70.0], MOTOR_CLS, 0.85)], f as f64 * 0.04, false);
+        }
+        assert_eq!(zc.total, 1);
+
+        // 0.80s RTSP stall: frame_idx advances by only 1, tid=1 splits to tid=2 ~200px ahead!
+        // Freeze frame on recovery, then normal frames -> time-projected ghost handover must latch tid=2.
+        zc.update(&[td(2, [335.0, 315.0, 385.0, 375.0], MOTOR_CLS, 0.85)], 0.96, true);
+        for k in 1..4 {
+            let x = 335.0 + k as f32 * 10.0;
+            let y = 315.0 - k as f32 * 8.0;
+            zc.update(&[td(2, [x, y, x + 50.0, y + 60.0], MOTOR_CLS, 0.85)], 0.96 + k as f64 * 0.04, false);
+        }
+        assert_eq!(zc.total, 1, "post-stall ID split must not double count");
+        assert!(zc.ghost_handovers >= 1);
+    }
+
+    #[test]
+    fn test_comoving_vertical_motor_split_suppressed() {
+        let zones = vec![make_zone("z1", "Bumiayu", "up-right", vec![[0, 0], [1000, 0], [1000, 700], [0, 700]])];
+        let mut zc = ZoneCounter::new(&zones, stop_and_go_cfg());
+
+        // Count main scooter tid=1.
+        for f in 0..4 {
+            let x = 200.0 + f as f32 * 12.0;
+            let y = 400.0 - f as f32 * 8.0;
+            zc.update(&[td(1, [x, y, x + 75.0, y + 75.0], MOTOR_CLS, 0.85)], f as f64 * 0.04, false);
+        }
+        assert_eq!(zc.total, 1);
+
+        // Co-moving upper rider fragment tid=2 overlaps top edge (ioa ~0.40, iou ~0.22) at identical speed.
+        for f in 4..8 {
+            let x = 200.0 + f as f32 * 12.0;
+            let y = 400.0 - f as f32 * 8.0;
+            zc.update(
+                &[
+                    td(1, [x, y, x + 75.0, y + 75.0], MOTOR_CLS, 0.85),
+                    td(2, [x + 12.0, y - 30.0, x + 60.0, y + 20.0], MOTOR_CLS, 0.60),
+                ],
+                f as f64 * 0.04,
+                false,
+            );
+        }
+        assert_eq!(zc.total, 1);
+        assert!(zc.suppressed_live_overlap >= 1);
+    }
+
+    #[test]
+    fn test_comoving_box_truck_cab_split_suppressed() {
+        let zones = vec![make_zone("z1", "Bumiayu", "up-right", vec![[0, 0], [1000, 0], [1000, 700], [0, 700]])];
+        let mut zc = ZoneCounter::new(&zones, stop_and_go_cfg());
+
+        // Count main cargo-box vehicle tid=1 (reclassified truck->car, 350x350 = 122500px).
+        for f in 0..4 {
+            let x = 100.0 + f as f32 * 12.0;
+            let y = 300.0 - f as f32 * 6.0;
+            zc.update(&[td(1, [x, y, x + 350.0, y + 350.0], CAR_CLS, 0.90)], f as f64 * 0.04, false);
+        }
+        assert_eq!(zc.total, 1);
+
+        // Co-moving front cab tid=2 (120x120 = 14400px <= 0.30*122500) overlaps front edge (ioa ~0.42) at identical speed.
+        for f in 4..8 {
+            let x = 100.0 + f as f32 * 12.0;
+            let y = 300.0 - f as f32 * 6.0;
+            zc.update(
+                &[
+                    td(1, [x, y, x + 350.0, y + 350.0], CAR_CLS, 0.90),
+                    td(2, [x + 300.0, y + 180.0, x + 420.0, y + 300.0], CAR_CLS, 0.85),
+                ],
+                f as f64 * 0.04,
+                false,
+            );
+        }
+        assert_eq!(zc.total, 1);
+        assert!(zc.suppressed_live_overlap >= 1);
     }
 }

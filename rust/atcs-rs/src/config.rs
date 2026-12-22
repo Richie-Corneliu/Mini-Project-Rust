@@ -54,7 +54,7 @@ impl Default for TrackerYamlConfig {
             track_activation_threshold: 0.2,
             minimum_consecutive_frames: 1,
             minimum_iou_threshold_first_assoc: 0.25,
-            minimum_iou_threshold_second_assoc: 0.75,
+            minimum_iou_threshold_second_assoc: 0.40,
         }
     }
 }
@@ -115,6 +115,18 @@ pub struct DetectorConfig {
     pub scale_far: f64,
     #[serde(default = "default_scale_near")]
     pub scale_near: f64,
+    #[serde(default = "default_night_mode")]
+    pub night_mode: String,
+    #[serde(default = "default_night_luma_enter")]
+    pub night_luma_enter: f32,
+    #[serde(default = "default_night_luma_exit")]
+    pub night_luma_exit: f32,
+    #[serde(default = "default_night_conf_boost")]
+    pub night_conf_boost: f32,
+    #[serde(default = "default_true")]
+    pub night_glare_filter: bool,
+    #[serde(default)]
+    pub night_tone_map: bool,
     #[serde(default)]
     pub tracker_config: TrackerYamlConfig,
 }
@@ -136,6 +148,12 @@ impl Default for DetectorConfig {
             perspective_scaling: true,
             scale_far: 0.42,
             scale_near: 1.95,
+            night_mode: "auto".to_string(),
+            night_luma_enter: 65.0,
+            night_luma_exit: 85.0,
+            night_conf_boost: 0.08,
+            night_glare_filter: true,
+            night_tone_map: false,
             tracker_config: TrackerYamlConfig::default(),
         }
     }
@@ -199,6 +217,14 @@ pub struct CounterConfig {
     pub allow_overtake_cross_zone: bool,
     #[serde(default)]
     pub overtake_max_dist_px: Option<f64>,
+    #[serde(default = "default_overtake_min_frames")]
+    pub overtake_min_frames: usize,
+    #[serde(default = "default_overtake_max_angle_deg")]
+    pub overtake_max_angle_deg: f64,
+    #[serde(default = "default_overtake_min_disp_mult")]
+    pub overtake_min_disp_mult: f64,
+    #[serde(default = "default_occlusion_ghost_ttl_mult")]
+    pub occlusion_ghost_ttl_mult: f64,
     #[serde(default = "default_cabin_rel_speed")]
     pub cabin_rel_speed_px: f64,
 }
@@ -234,6 +260,10 @@ impl Default for CounterConfig {
             stationary_lock_clear_frames: 15,
             allow_overtake_cross_zone: true,
             overtake_max_dist_px: None,
+            overtake_min_frames: 4,
+            overtake_max_angle_deg: 45.0,
+            overtake_min_disp_mult: 2.0,
+            occlusion_ghost_ttl_mult: 2.5,
             cabin_rel_speed_px: 3.0,
         }
     }
@@ -284,7 +314,15 @@ fn default_class_window() -> usize { 15 }
 fn default_lost_track_buffer() -> usize { 90 }
 fn default_min_consec() -> usize { 1 }
 fn default_iou_first() -> f32 { 0.25 }
-fn default_iou_second() -> f32 { 0.75 }
+fn default_iou_second() -> f32 { 0.40 }
+fn default_night_mode() -> String { "auto".to_string() }
+fn default_night_luma_enter() -> f32 { 65.0 }
+fn default_night_luma_exit() -> f32 { 85.0 }
+fn default_night_conf_boost() -> f32 { 0.08 }
+fn default_overtake_min_frames() -> usize { 4 }
+fn default_overtake_max_angle_deg() -> f64 { 45.0 }
+fn default_overtake_min_disp_mult() -> f64 { 2.0 }
+fn default_occlusion_ghost_ttl_mult() -> f64 { 2.5 }
 fn default_lock_frames() -> usize { 3 }
 fn default_motor_flip_frames() -> usize { 4 }
 fn default_car_flip_frames() -> usize { 6 }
@@ -374,6 +412,10 @@ pub struct RawNode {
     pub allowed_directions: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motion_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_overtake_cross_zone: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overtake_max_dist_px: Option<f64>,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1016,6 +1058,8 @@ pub fn create_node_entry(
         truck_min_height_ratio: opt_pos_float(obj.get("truck_min_height_ratio"), None),
         allowed_directions,
         motion_mode: None,
+        allow_overtake_cross_zone: None,
+        overtake_max_dist_px: None,
         enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         zones: Some(canonical_to_yaml_value(&zones)),
     };
@@ -1269,6 +1313,12 @@ ui:
         let s: Settings = serde_yaml_ng::from_str(yaml).unwrap();
         assert_eq!(s.detector.tracker_config.lost_track_buffer, 75);
         assert_eq!(s.detector.tracker_config.minimum_consecutive_frames, 2);
+        assert_eq!(s.detector.night_mode, "auto");
+        assert_eq!(s.detector.night_luma_enter, 65.0);
+        assert_eq!(s.detector.night_luma_exit, 85.0);
+        assert_eq!(s.detector.night_conf_boost, 0.08);
+        assert!(s.detector.night_glare_filter);
+        assert!(!s.detector.night_tone_map);
         assert_eq!(s.counter.motor_flip_frames, 5);
         assert_eq!(s.counter.ghost_ttl_frames, 10);
         assert_eq!(s.counter.min_track_frames, 3);
@@ -1276,7 +1326,31 @@ ui:
         assert_eq!(s.counter.motion_window_frames, 6);
         assert_eq!(s.counter.stop_frames, 12);
         assert!(s.counter.allow_overtake_cross_zone);
+        assert_eq!(s.counter.overtake_min_frames, 4);
+        assert_eq!(s.counter.overtake_max_angle_deg, 45.0);
+        assert_eq!(s.counter.overtake_min_disp_mult, 2.0);
+        assert_eq!(s.counter.occlusion_ghost_ttl_mult, 2.5);
         assert!(s.ui.show_diagnostics);
+    }
+
+    #[test]
+    fn test_settings_repo_yaml_loads() {
+        let root = detect_project_root(None);
+        let s = load_settings(&root.join("config").join("settings.yaml")).unwrap();
+        assert!((s.stream.gap_thresh_sec - 0.35).abs() < 1e-6);
+        assert!((s.detector.tracker_config.minimum_iou_threshold_second_assoc - 0.40).abs() < 1e-6);
+        assert_eq!(s.counter.overtake_max_dist_px, Some(120.0));
+        assert_eq!(s.counter.overtake_min_frames, 4);
+        assert_eq!(s.counter.overtake_max_angle_deg, 45.0);
+        assert_eq!(s.counter.overtake_min_disp_mult, 2.0);
+        assert_eq!(s.counter.occlusion_ghost_ttl_mult, 2.5);
+        assert_eq!(s.detector.night_mode, "auto");
+        let nodes = load_nodes(&root.join("config").join("nodes.yaml")).unwrap();
+        let n06 = nodes.iter().find(|n| n.id == "node_06").unwrap();
+        assert_eq!(n06.scale_far, Some(0.22));
+        let n02 = nodes.iter().find(|n| n.id == "node_02").unwrap();
+        assert_eq!(n02.scale_far, Some(0.3));
+        assert_eq!(n02.scale_near, Some(2.1));
     }
 
     #[test]
