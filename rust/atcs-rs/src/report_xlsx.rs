@@ -30,9 +30,9 @@ const COL_MUTED_FG: &str = "#94A3B8";
 const COL_TEXT_DARK: &str = "#0F172A";
 const COL_TEXT_SUB: &str = "#475569";
 
-const COL_MOTOR: &str = "#0EA5E9";
-const COL_MOBIL: &str = "#F59E0B";
-const COL_TRUK: &str = "#E11D48";
+const COL_MOTOR: &str = "#16A34A";
+const COL_MOBIL: &str = "#EAB308";
+const COL_TRUK: &str = "#DC2626";
 
 const DIR_PALETTE: [&str; 6] = [
     "#0EA5E9", "#10B981", "#8B5CF6", "#F59E0B", "#EC4899", "#14B8A6",
@@ -91,6 +91,9 @@ struct Palette {
     group_kuartal: Format,
     col_hdr: Format,
     col_hdr_left: Format,
+    col_hdr_motor: Format,
+    col_hdr_mobil: Format,
+    col_hdr_truk: Format,
     kpi_label: Format,
     kpi_val_int: Format,
     kpi_val_dec: Format,
@@ -250,6 +253,21 @@ impl Palette {
                 .set_font_size(9.5)
                 .set_align(FormatAlign::Left)
                 .set_text_wrap(),
+            col_hdr_motor: hdr_base(COL_NAVY_MID)
+                .set_font_size(9.5)
+                .set_text_wrap()
+                .set_border_bottom(FormatBorder::Thick)
+                .set_border_bottom_color(Color::RGB(color_hex(COL_MOTOR))),
+            col_hdr_mobil: hdr_base(COL_NAVY_MID)
+                .set_font_size(9.5)
+                .set_text_wrap()
+                .set_border_bottom(FormatBorder::Thick)
+                .set_border_bottom_color(Color::RGB(color_hex(COL_MOBIL))),
+            col_hdr_truk: hdr_base(COL_NAVY_MID)
+                .set_font_size(9.5)
+                .set_text_wrap()
+                .set_border_bottom(FormatBorder::Thick)
+                .set_border_bottom_color(Color::RGB(color_hex(COL_TRUK))),
             kpi_label: kpi_base()
                 .set_bold()
                 .set_font_size(8.5)
@@ -811,9 +829,9 @@ fn build_summary_sheet(
     ws.write_string_with_format(9, 0, "Jam (WIB)", &pal.col_hdr_left)?;
     ws.write_string_with_format(9, 1, "Total", &pal.col_hdr)?;
     ws.write_string_with_format(9, 2, "SMP", &pal.col_hdr)?;
-    ws.write_string_with_format(9, 3, "Motor", &pal.col_hdr)?;
-    ws.write_string_with_format(9, 4, "Mobil", &pal.col_hdr)?;
-    ws.write_string_with_format(9, 5, "Truk/Bus", &pal.col_hdr)?;
+    ws.write_string_with_format(9, 3, "Motor", &pal.col_hdr_motor)?;
+    ws.write_string_with_format(9, 4, "Mobil", &pal.col_hdr_mobil)?;
+    ws.write_string_with_format(9, 5, "Truk/Bus", &pal.col_hdr_truk)?;
     for (idx, dname) in report.directions.iter().enumerate() {
         ws.write_string_with_format(9, 6 + idx as u16, dname, &pal.col_hdr)?;
     }
@@ -1046,9 +1064,9 @@ fn build_summary_sheet(
     // Mini-Table Right (Cols 5..=10, F..K): Perbandingan Antar Arah
     ws.merge_range(36, 5, 36, 10, "PERBANDINGAN ANTAR ARAH", &pal.section_title)?;
     ws.write_string_with_format(37, 5, "Arah / Zona", &pal.col_hdr_left)?;
-    ws.write_string_with_format(37, 6, "Motor", &pal.col_hdr)?;
-    ws.write_string_with_format(37, 7, "Mobil", &pal.col_hdr)?;
-    ws.write_string_with_format(37, 8, "Truk/Bus", &pal.col_hdr)?;
+    ws.write_string_with_format(37, 6, "Motor", &pal.col_hdr_motor)?;
+    ws.write_string_with_format(37, 7, "Mobil", &pal.col_hdr_mobil)?;
+    ws.write_string_with_format(37, 8, "Truk/Bus", &pal.col_hdr_truk)?;
     ws.write_string_with_format(37, 9, "Total", &pal.col_hdr)?;
     ws.write_string_with_format(37, 10, "Proporsi", &pal.col_hdr)?;
 
@@ -1271,7 +1289,13 @@ fn build_detail_sheet(
         "SMP",
     ];
     for (c, h) in headers.iter().enumerate() {
-        let fmt = if c <= 2 { &pal.col_hdr_left } else { &pal.col_hdr };
+        let fmt = match c {
+            0..=2 => &pal.col_hdr_left,
+            3 => &pal.col_hdr_motor,
+            4 => &pal.col_hdr_mobil,
+            5 => &pal.col_hdr_truk,
+            _ => &pal.col_hdr,
+        };
         ws.write_string_with_format(2, c as u16, *h, fmt)?;
     }
 

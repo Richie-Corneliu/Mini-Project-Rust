@@ -348,12 +348,40 @@ fn draw_text(rgb: &mut [u8], w: u32, h: u32, x: i32, y: i32, text: &str, color: 
     }
 }
 
+fn draw_rect_stroke(
+    rgb: &mut [u8],
+    w: u32,
+    h: u32,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    color: [u8; 3],
+    px: i32,
+) {
+    let t = px.max(1) - 1;
+    fill_rect_alpha(rgb, w, h, x1, y1, x2, y1 + t, color, 1.0);
+    fill_rect_alpha(rgb, w, h, x1, y2 - t, x2, y2, color, 1.0);
+    fill_rect_alpha(rgb, w, h, x1, y1, x1 + t, y2, color, 1.0);
+    fill_rect_alpha(rgb, w, h, x2 - t, y1, x2, y2, color, 1.0);
+}
+
+const HALO_COLOR: [u8; 3] = [11, 17, 26];
+
 fn class_color(label: &str) -> [u8; 3] {
     match label {
-        "motor" => [56, 189, 248],
-        "mobil" => [234, 179, 8],
-        "truk/bus" => [249, 115, 22],
+        "motor" => [0, 230, 64],
+        "mobil" => [255, 208, 0],
+        "truk/bus" => [255, 26, 26],
         _ => [203, 213, 225],
+    }
+}
+
+fn class_text_color(label: &str) -> [u8; 3] {
+    if label == "truk/bus" {
+        [255, 255, 255]
+    } else {
+        HALO_COLOR
     }
 }
 
@@ -527,7 +555,9 @@ pub fn render_and_encode_jpeg_with_extras(
         let y1 = td.det.xyxy[1].round() as i32;
         let x2 = td.det.xyxy[2].round() as i32;
         let y2 = td.det.xyxy[3].round() as i32;
-        draw_rect_outline(&mut buf, w, h, x1, y1, x2, y2, col, 1);
+        let thick = if (x2 - x1).min(y2 - y1) >= 120 { 3 } else { 2 };
+        draw_rect_stroke(&mut buf, w, h, x1 - 1, y1 - 1, x2 + 1, y2 + 1, HALO_COLOR, thick + 2);
+        draw_rect_stroke(&mut buf, w, h, x1, y1, x2, y2, col, thick);
         let tag = if extras.show_diagnostics {
             let area = td.det.area().round() as i32;
             format!(
@@ -542,8 +572,8 @@ pub fn render_and_encode_jpeg_with_extras(
         };
         let tag_w = (tag.len() as i32) * 6 + 6;
         let ty = (y1 - 12).max(2);
-        fill_rect_alpha(&mut buf, w, h, x1, ty, x1 + tag_w, ty + 11, [11, 17, 26], 0.80);
-        draw_text(&mut buf, w, h, x1 + 3, ty + 2, &tag, col, 1);
+        fill_rect_alpha(&mut buf, w, h, x1 - 1, ty, x1 - 1 + tag_w, ty + 11, col, 1.0);
+        draw_text(&mut buf, w, h, x1 + 2, ty + 2, &tag, class_text_color(lbl), 1);
 
         if extras.show_diagnostics && td.det.effective_truck_min_area > 0.0 {
             let dtag = format!("TMIN {}", td.det.effective_truck_min_area.round() as i32);
@@ -555,20 +585,27 @@ pub fn render_and_encode_jpeg_with_extras(
     }
 
     // 4. Top-left HUD pill
-    let hud_w = 340.min(w as i32 - 20);
+    let seg_m = format!("MTR {}  ", counts.motor);
+    let seg_b = format!("MBL {}  ", counts.mobil);
+    let seg_t = format!("TRK {}  ", counts.truk);
+    let seg_tot = format!("TOT {}", counts.total());
+    let line2_w = ((seg_m.len() + seg_b.len() + seg_t.len() + seg_tot.len()) as i32) * 6;
+    let hud_w = 340.max(line2_w + 18).min(w as i32 - 20);
     let hud_h = 54;
     fill_rect_alpha(&mut buf, w, h, 10, 10, 10 + hud_w, 10 + hud_h, [11, 17, 26], 0.76);
     draw_rect_outline(&mut buf, w, h, 10, 10, 10 + hud_w, 10 + hud_h, [38, 51, 69], 1);
     let line1 = format!("{} | FPS {:.1} | OCC {}", node_name, fps, occupancy);
-    let line2 = format!(
-        "MTR {}  MBL {}  TRK {}  TOT {}",
-        counts.motor,
-        counts.mobil,
-        counts.truk,
-        counts.total()
-    );
     draw_text(&mut buf, w, h, 18, 18, &line1, [248, 250, 252], 1);
-    draw_text(&mut buf, w, h, 18, 36, &line2, [234, 179, 8], 1);
+    let mut hx = 18i32;
+    for (seg, scol) in [
+        (&seg_m, class_color("motor")),
+        (&seg_b, class_color("mobil")),
+        (&seg_t, class_color("truk/bus")),
+        (&seg_tot, [248, 250, 252]),
+    ] {
+        draw_text(&mut buf, w, h, hx, 36, seg, scol, 1);
+        hx += (seg.len() as i32) * 6;
+    }
 
     // 5. Optional top-right Diagnostics HUD
     if extras.show_diagnostics && w >= 520 {
@@ -743,5 +780,30 @@ mod tests {
         .expect("plain jpeg");
         assert_eq!(&jpg_diag[..2], &[0xFF, 0xD8]);
         assert_ne!(jpg_diag, jpg_plain);
+    }
+
+    #[test]
+    fn test_traffic_light_palette_and_halo_outline() {
+        assert_eq!(class_color("motor"), [0, 230, 64]);
+        assert_eq!(class_color("mobil"), [255, 208, 0]);
+        assert_eq!(class_color("truk/bus"), [255, 26, 26]);
+        assert_eq!(class_text_color("motor"), HALO_COLOR);
+        assert_eq!(class_text_color("mobil"), HALO_COLOR);
+        assert_eq!(class_text_color("truk/bus"), [255, 255, 255]);
+
+        let w = 200u32;
+        let h = 200u32;
+        let mut buf = vec![128u8; (w * h * 3) as usize];
+        draw_rect_stroke(&mut buf, w, h, 49, 49, 101, 101, HALO_COLOR, 4);
+        draw_rect_stroke(&mut buf, w, h, 50, 50, 100, 100, class_color("truk/bus"), 2);
+        let px = |x: u32, y: u32| -> [u8; 3] {
+            let i = ((y * w + x) * 3) as usize;
+            [buf[i], buf[i + 1], buf[i + 2]]
+        };
+        assert_eq!(px(49, 75), HALO_COLOR);
+        assert_eq!(px(50, 75), [255, 26, 26]);
+        assert_eq!(px(51, 75), [255, 26, 26]);
+        assert_eq!(px(52, 75), HALO_COLOR);
+        assert_eq!(px(53, 75), [128, 128, 128]);
     }
 }

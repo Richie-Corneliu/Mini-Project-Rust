@@ -16,10 +16,10 @@ except ImportError:
     _HAS_PIL = False
 
 CLASS_INFO = {
-    2: ("mobil", (0, 0, 255)),       # merah
-    3: ("motor", (0, 255, 0)),       # hijau
-    5: ("truk/bus", (0, 255, 255)),  # kuning
-    7: ("truk/bus", (0, 255, 255)),  # kuning
+    2: ("mobil", (0, 208, 255)),     # kuning (#FFD000)
+    3: ("motor", (64, 230, 0)),      # hijau (#00E640)
+    5: ("truk/bus", (26, 26, 255)),  # merah (#FF1A1A)
+    7: ("truk/bus", (26, 26, 255)),  # merah (#FF1A1A)
 }
 
 DIAG_ENV = "ATCS_DIAGNOSTICS"
@@ -78,9 +78,9 @@ _HUD_TEXT_CACHE: Dict[Tuple[int, int, int, int, int, int], Optional[Tuple[np.nda
 _HUD_TEXT_CACHE_MAX = 64
 
 _HUD_DOT_COLORS_RGB = (
-    ("motor", "Motor", (34, 197, 94)),       # #22c55e
-    ("mobil", "Mobil", (248, 113, 113)),     # #f87171
-    ("truk/bus", "Truk/Bus", (234, 179, 8)), # #eab308
+    ("motor", "Motor", (0, 230, 64)),       # #00E640
+    ("mobil", "Mobil", (255, 208, 0)),      # #FFD000
+    ("truk/bus", "Truk/Bus", (255, 26, 26)), # #FF1A1A
 )
 
 
@@ -465,7 +465,9 @@ class Renderer:
                 color = info[1] if info else (255, 255, 255)
                 lbl = info[0] if info else "?"
                 x1, y1, x2, y2 = xyxy[i].astype(int).tolist()
-                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                thick = 3 if min(x2 - x1, y2 - y1) >= 120 else 2
+                cv2.rectangle(frame, (x1 - 1, y1 - 1), (x2 + 1, y2 + 1), (26, 17, 11), thick + 2)
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, thick)
                 text = f"#{int(tids[i])} {lbl}"
                 if self.debug and confs is not None:
                     text += f" {confs[i]:.2f}"
@@ -473,8 +475,13 @@ class Renderer:
                     text = self._diag_label(int(tids[i]), text, xyxy[i])
                 elif self.show_dims:
                     text += f" {x2-x1}x{y2-y1}"
-                cv2.putText(frame, text, (x1, max(0, y1 - 5)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1, cv2.LINE_AA)
+                (tw, th), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+                ty2 = max(th + baseline + 4, y1)
+                ty1 = ty2 - th - baseline - 4
+                cv2.rectangle(frame, (x1, ty1), (x1 + tw + 6, ty2), color, -1)
+                txt_col = (255, 255, 255) if lbl == "truk/bus" else (26, 17, 11)
+                cv2.putText(frame, text, (x1 + 3, ty2 - baseline - 2),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.45, txt_col, 1, cv2.LINE_AA)
                 cv2.circle(frame, tuple(cents[i]), 3, (0, 255, 255), -1)
 
         self._draw_counts(frame, counts)

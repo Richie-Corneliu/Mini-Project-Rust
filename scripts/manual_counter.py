@@ -37,9 +37,9 @@ except ImportError:   # launched as `python scripts/manual_counter.py`
                                            format_markdown, normalize_counts)
 
 # Manual-count key -> (BGR accent, canonical evaluate_accuracy key)
-CLASSES = (("motor", (0, 220, 90), "motor"),
-           ("mobil", (60, 120, 255), "mobil"),
-           ("bis/truk", (0, 220, 220), "truk_bus"))
+CLASSES = (("motor", (64, 230, 0), "motor"),
+           ("mobil", (0, 208, 255), "mobil"),
+           ("bis/truk", (26, 26, 255), "truk_bus"))
 CLASS_NAMES = tuple(name for name, _, _ in CLASSES)
 CANON = tuple(canon for _, _, canon in CLASSES)
 

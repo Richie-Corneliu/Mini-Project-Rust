@@ -20,10 +20,10 @@
   --ink-secondary: #94a3b8;
   --ink-muted: #8594a8;
 
-  /* Vehicle class palette matches live CCTV bounding boxes. */
+  /* Vehicle class palette matches live CCTV bounding boxes (traffic light). */
   --motor: #22c55e;
-  --mobil: #ef4444;
-  --truk: #eab308;
+  --mobil: #eab308;
+  --truk: #ef4444;
   --accent: #38bdf8;
 
   --lancar: #10b981;
@@ -1893,8 +1893,8 @@ button:disabled, input:disabled, select:disabled {
   color: var(--ink);
 }
 .slot-table tfoot .ft-motor { color: var(--motor); }
-.slot-table tfoot .ft-mobil { color: #f87171; }
-.slot-table tfoot .ft-truk  { color: var(--truk); }
+.slot-table tfoot .ft-mobil { color: var(--mobil); }
+.slot-table tfoot .ft-truk  { color: #f87171; }
 .slot-table tfoot .ft-total { color: var(--accent); }
 
 @media (max-width: 1180px) {
