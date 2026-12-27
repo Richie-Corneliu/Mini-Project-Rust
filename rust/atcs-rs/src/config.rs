@@ -109,6 +109,12 @@ pub struct DetectorConfig {
     pub truck_min_height_ratio: f64,
     #[serde(default = "default_car_min_area")]
     pub car_min_area: f64,
+    #[serde(default)]
+    pub bus_min_area: Option<f64>,
+    #[serde(default)]
+    pub bus_min_height_ratio: Option<f64>,
+    #[serde(default = "default_bus_demote_conf")]
+    pub bus_demote_conf: f32,
     #[serde(default = "default_true")]
     pub perspective_scaling: bool,
     #[serde(default = "default_scale_far")]
@@ -145,6 +151,9 @@ impl Default for DetectorConfig {
             truck_min_area: 12000.0,
             truck_min_height_ratio: 0.070,
             car_min_area: 3000.0,
+            bus_min_area: None,
+            bus_min_height_ratio: None,
+            bus_demote_conf: 0.70,
             perspective_scaling: true,
             scale_far: 0.42,
             scale_near: 1.95,
@@ -179,6 +188,10 @@ pub struct CounterConfig {
     pub car_flip_frames: usize,
     #[serde(default = "default_truck_confirm_frames")]
     pub truck_confirm_frames: usize,
+    #[serde(default = "default_bus_promote_max_aspect")]
+    pub bus_promote_max_aspect: f64,
+    #[serde(default = "default_bus_truck_flip_frames")]
+    pub bus_truck_flip_frames: usize,
     #[serde(default = "default_cabin_iou")]
     pub cabin_iou: f64,
     #[serde(default = "default_cabin_area_ratio")]
@@ -241,6 +254,8 @@ impl Default for CounterConfig {
             car_lock_frames: 3,
             car_flip_frames: 6,
             truck_confirm_frames: 5,
+            bus_promote_max_aspect: 3.0,
+            bus_truck_flip_frames: 4,
             cabin_iou: 0.6,
             cabin_area_ratio: 0.55,
             still_count_frames: 30,
@@ -305,6 +320,7 @@ fn default_min_area() -> f64 { 20.0 }
 fn default_truck_min_area() -> f64 { 12000.0 }
 fn default_truck_min_height_ratio() -> f64 { 0.070 }
 fn default_car_min_area() -> f64 { 3000.0 }
+fn default_bus_demote_conf() -> f32 { 0.70 }
 fn default_scale_far() -> f64 { 0.42 }
 fn default_scale_near() -> f64 { 1.95 }
 fn default_dedup_cooldown() -> f64 { 4.0 }
@@ -327,6 +343,8 @@ fn default_lock_frames() -> usize { 3 }
 fn default_motor_flip_frames() -> usize { 4 }
 fn default_car_flip_frames() -> usize { 6 }
 fn default_truck_confirm_frames() -> usize { 5 }
+fn default_bus_promote_max_aspect() -> f64 { 3.0 }
+fn default_bus_truck_flip_frames() -> usize { 4 }
 fn default_cabin_iou() -> f64 { 0.6 }
 fn default_cabin_area_ratio() -> f64 { 0.55 }
 fn default_still_count_frames() -> usize { 30 }
@@ -403,6 +421,10 @@ pub struct RawNode {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub car_min_area: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub bus_min_area: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bus_min_height_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scale_far: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale_near: Option<f64>,
@@ -437,6 +459,8 @@ pub struct PublicNodeConfig {
     pub source: String,
     pub truck_min_area: Option<f64>,
     pub car_min_area: Option<f64>,
+    pub bus_min_area: Option<f64>,
+    pub bus_min_height_ratio: Option<f64>,
     pub scale_far: Option<f64>,
     pub scale_near: Option<f64>,
     pub truck_min_height_ratio: Option<f64>,
@@ -464,6 +488,8 @@ impl RawNode {
             source,
             truck_min_area: self.truck_min_area,
             car_min_area: self.car_min_area,
+            bus_min_area: self.bus_min_area,
+            bus_min_height_ratio: self.bus_min_height_ratio,
             scale_far: self.scale_far,
             scale_near: self.scale_near,
             truck_min_height_ratio: self.truck_min_height_ratio,
@@ -1053,6 +1079,8 @@ pub fn create_node_entry(
         source: Some(source),
         truck_min_area: opt_pos_float(obj.get("truck_min_area"), Some(DEFAULT_NODE_TRUCK_MIN_AREA)),
         car_min_area: opt_pos_float(obj.get("car_min_area"), None),
+        bus_min_area: opt_pos_float(obj.get("bus_min_area"), None),
+        bus_min_height_ratio: opt_pos_float(obj.get("bus_min_height_ratio"), None),
         scale_far: opt_pos_float(obj.get("scale_far"), Some(DEFAULT_NODE_SCALE_FAR)),
         scale_near: opt_pos_float(obj.get("scale_near"), Some(DEFAULT_NODE_SCALE_NEAR)),
         truck_min_height_ratio: opt_pos_float(obj.get("truck_min_height_ratio"), None),
@@ -1163,6 +1191,12 @@ pub fn update_node_entry(
     }
     if obj.contains_key("car_min_area") {
         node.car_min_area = opt_pos_float(obj.get("car_min_area"), None);
+    }
+    if obj.contains_key("bus_min_area") {
+        node.bus_min_area = opt_pos_float(obj.get("bus_min_area"), None);
+    }
+    if obj.contains_key("bus_min_height_ratio") {
+        node.bus_min_height_ratio = opt_pos_float(obj.get("bus_min_height_ratio"), None);
     }
     if obj.contains_key("scale_far") {
         node.scale_far = opt_pos_float(obj.get("scale_far"), node.scale_far);
@@ -1319,6 +1353,9 @@ ui:
         assert_eq!(s.detector.night_conf_boost, 0.08);
         assert!(s.detector.night_glare_filter);
         assert!(!s.detector.night_tone_map);
+        assert_eq!(s.detector.bus_min_area, None);
+        assert_eq!(s.detector.bus_min_height_ratio, None);
+        assert!((s.detector.bus_demote_conf - 0.70).abs() < 1e-6);
         assert_eq!(s.counter.motor_flip_frames, 5);
         assert_eq!(s.counter.ghost_ttl_frames, 10);
         assert_eq!(s.counter.min_track_frames, 3);
@@ -1330,6 +1367,8 @@ ui:
         assert_eq!(s.counter.overtake_max_angle_deg, 45.0);
         assert_eq!(s.counter.overtake_min_disp_mult, 2.0);
         assert_eq!(s.counter.occlusion_ghost_ttl_mult, 2.5);
+        assert!((s.counter.bus_promote_max_aspect - 3.0).abs() < 1e-6);
+        assert_eq!(s.counter.bus_truck_flip_frames, 4);
         assert!(s.ui.show_diagnostics);
     }
 
@@ -1339,11 +1378,16 @@ ui:
         let s = load_settings(&root.join("config").join("settings.yaml")).unwrap();
         assert!((s.stream.gap_thresh_sec - 0.35).abs() < 1e-6);
         assert!((s.detector.tracker_config.minimum_iou_threshold_second_assoc - 0.40).abs() < 1e-6);
+        assert_eq!(s.detector.bus_min_area, None);
+        assert_eq!(s.detector.bus_min_height_ratio, None);
+        assert!((s.detector.bus_demote_conf - 0.70).abs() < 1e-6);
         assert_eq!(s.counter.overtake_max_dist_px, Some(120.0));
         assert_eq!(s.counter.overtake_min_frames, 4);
         assert_eq!(s.counter.overtake_max_angle_deg, 45.0);
         assert_eq!(s.counter.overtake_min_disp_mult, 2.0);
         assert_eq!(s.counter.occlusion_ghost_ttl_mult, 2.5);
+        assert!((s.counter.bus_promote_max_aspect - 3.0).abs() < 1e-6);
+        assert_eq!(s.counter.bus_truck_flip_frames, 4);
         assert_eq!(s.detector.night_mode, "auto");
         let nodes = load_nodes(&root.join("config").join("nodes.yaml")).unwrap();
         let n06 = nodes.iter().find(|n| n.id == "node_06").unwrap();
@@ -1351,6 +1395,39 @@ ui:
         let n02 = nodes.iter().find(|n| n.id == "node_02").unwrap();
         assert_eq!(n02.scale_far, Some(0.3));
         assert_eq!(n02.scale_near, Some(2.1));
+        assert!(nodes.iter().all(|n| n.bus_min_area.is_none()));
+    }
+
+    #[test]
+    fn test_config_bus_calibration_fields_roundtrip() {
+        let s: Settings = serde_yaml_ng::from_str("{}").unwrap();
+        assert!((s.detector.bus_demote_conf - 0.70).abs() < 1e-6);
+        assert!((s.counter.bus_promote_max_aspect - 3.0).abs() < 1e-6);
+        assert_eq!(s.counter.bus_truck_flip_frames, 4);
+        assert_eq!(s.detector.bus_min_area, None);
+        assert_eq!(s.detector.bus_min_height_ratio, None);
+
+        let raw_yaml = r#"
+id: node_bus_test
+nama: Uji Bus
+bus_min_area: 20000.0
+bus_min_height_ratio: 0.09
+"#;
+        let node: RawNode = serde_yaml_ng::from_str(raw_yaml).unwrap();
+        assert_eq!(node.bus_min_area, Some(20000.0));
+        assert_eq!(node.bus_min_height_ratio, Some(0.09));
+        let pub_node = node.to_public();
+        assert_eq!(pub_node.bus_min_area, Some(20000.0));
+        assert_eq!(pub_node.bus_min_height_ratio, Some(0.09));
+        let re_yaml = serde_yaml_ng::to_string(&node).unwrap();
+        let re_node: RawNode = serde_yaml_ng::from_str(&re_yaml).unwrap();
+        assert_eq!(re_node.bus_min_area, Some(20000.0));
+        assert_eq!(re_node.bus_min_height_ratio, Some(0.09));
+
+        let root = detect_project_root(None);
+        let nodes = load_nodes(&root.join("config").join("nodes.yaml")).unwrap();
+        assert!(!nodes.is_empty());
+        assert!(nodes.iter().all(|n| n.bus_min_area.is_none()));
     }
 
     #[test]

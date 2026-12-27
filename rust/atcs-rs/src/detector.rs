@@ -20,6 +20,9 @@ pub const TRUCK_CLS: i64 = 7;
 pub const DEFAULT_TRUCK_MIN_AREA: f64 = 12000.0;
 pub const DEFAULT_TRUCK_MIN_HEIGHT_RATIO: f64 = 0.070;
 pub const DEFAULT_CAR_MIN_AREA: f64 = 3000.0;
+pub const DEFAULT_BUS_MIN_AREA_RATIO: f64 = 0.75;
+pub const DEFAULT_BUS_MIN_HEIGHT_RATIO_MULT: f64 = 0.85;
+pub const DEFAULT_BUS_DEMOTE_CONF: f32 = 0.70;
 pub const DEFAULT_SCALE_FAR: f64 = 0.42;
 pub const DEFAULT_SCALE_NEAR: f64 = 1.95;
 pub const MIN_PERSPECTIVE_SPAN_PX: f64 = 40.0;
@@ -32,9 +35,12 @@ pub struct Detection {
     pub raw_class_id: i64,
     pub reclassified: bool,
     pub demoted_car: bool,
+    pub perspective_heavy: bool,
     pub perspective_truck: bool,
     pub effective_truck_min_area: f32,
     pub effective_truck_min_height: f32,
+    pub effective_bus_min_area: f32,
+    pub effective_bus_min_height: f32,
 }
 
 impl Detection {
@@ -46,9 +52,12 @@ impl Detection {
             raw_class_id: class_id,
             reclassified: false,
             demoted_car: false,
+            perspective_heavy: false,
             perspective_truck: false,
             effective_truck_min_area: 0.0,
             effective_truck_min_height: 0.0,
+            effective_bus_min_area: 0.0,
+            effective_bus_min_height: 0.0,
         }
     }
 
@@ -72,8 +81,12 @@ pub fn class_priority(cls: i64) -> u8 {
     }
 }
 
-pub fn is_truck_cls(cls: i64) -> bool {
+pub fn is_heavy_cls(cls: i64) -> bool {
     cls == BUS_CLS || cls == TRUCK_CLS
+}
+
+pub fn is_truck_cls(cls: i64) -> bool {
+    is_heavy_cls(cls)
 }
 
 pub fn perspective_linear_scale_for_y(
@@ -310,7 +323,7 @@ pub fn suppress_duplicates_and_nested(dets: Vec<Detection>, duplicate_iou: f32) 
                 continue;
             }
             let v = &dets[vi];
-            if !(v.class_id == CAR_CLS || is_truck_cls(v.class_id))
+            if !(v.class_id == CAR_CLS || is_heavy_cls(v.class_id))
                 || v.demoted_car
                 || v.confidence < 0.30
             {
@@ -346,7 +359,7 @@ pub fn suppress_duplicates_and_nested(dets: Vec<Detection>, duplicate_iou: f32) 
         let cx = 0.5 * (c.xyxy[0] + c.xyxy[2]);
         let cy = 0.5 * (c.xyxy[1] + c.xyxy[3]);
         for ti in 0..n {
-            if ti == ci || !keep[ti] || !is_truck_cls(dets[ti].class_id) {
+            if ti == ci || !keep[ti] || !is_heavy_cls(dets[ti].class_id) {
                 continue;
             }
             let t = &dets[ti];
@@ -363,6 +376,35 @@ pub fn suppress_duplicates_and_nested(dets: Vec<Detection>, duplicate_iou: f32) 
             {
                 keep[ci] = false;
                 break;
+            }
+        }
+    }
+
+    // Pass B4: Nested BUS <-> TRUCK suppression
+    for i in 0..n {
+        if !keep[i] || !is_heavy_cls(dets[i].class_id) {
+            continue;
+        }
+        for j in (i + 1)..n {
+            if !keep[j] || !is_heavy_cls(dets[j].class_id) || dets[i].class_id == dets[j].class_id {
+                continue;
+            }
+            let area_i = dets[i].area();
+            let area_j = dets[j].area();
+            let (smaller_idx, larger_idx) = if area_i < area_j {
+                (i, j)
+            } else if area_j < area_i {
+                (j, i)
+            } else {
+                continue;
+            };
+            if dets[smaller_idx].area() < 0.85 * dets[larger_idx].area()
+                && box_ioa(dets[smaller_idx].xyxy, dets[larger_idx].xyxy) >= 0.70
+            {
+                keep[smaller_idx] = false;
+                if smaller_idx == i {
+                    break;
+                }
             }
         }
     }
@@ -415,8 +457,22 @@ pub fn cross_class_nms(dets: Vec<Detection>, duplicate_iou: f32) -> Vec<Detectio
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SizeHeuristicParams {
+    pub truck_min_area: f64,
+    pub car_min_area: f64,
+    pub truck_min_height_ratio: f64,
+    pub bus_min_area: Option<f64>,
+    pub bus_min_height_ratio: Option<f64>,
+    pub bus_demote_conf: Option<f32>,
+    pub frame_height: Option<u32>,
+    pub perspective_scaling: bool,
+    pub scale_far: f64,
+    pub scale_near: f64,
+}
+
 pub fn apply_size_heuristics(
-    mut dets: Vec<Detection>,
+    dets: Vec<Detection>,
     truck_min_area: f64,
     car_min_area: f64,
     truck_min_height_ratio: f64,
@@ -426,14 +482,58 @@ pub fn apply_size_heuristics(
     scale_far: f64,
     scale_near: f64,
 ) -> Vec<Detection> {
+    let params = SizeHeuristicParams {
+        truck_min_area,
+        car_min_area,
+        truck_min_height_ratio,
+        bus_min_area: None,
+        bus_min_height_ratio: None,
+        bus_demote_conf: None,
+        frame_height,
+        perspective_scaling,
+        scale_far,
+        scale_near,
+    };
+    apply_size_heuristics_with_params(dets, &params, zones)
+}
+
+pub fn apply_size_heuristics_with_params(
+    mut dets: Vec<Detection>,
+    params: &SizeHeuristicParams,
+    zones: &[CanonicalZone],
+) -> Vec<Detection> {
     if dets.is_empty() {
         return dets;
     }
-    let base_truck_h = match frame_height {
-        Some(h) if h > 0 && truck_min_height_ratio > 0.0 => (h as f64) * truck_min_height_ratio,
+    let base_truck_h = match params.frame_height {
+        Some(h) if h > 0 && params.truck_min_height_ratio > 0.0 => {
+            (h as f64) * params.truck_min_height_ratio
+        }
         _ => 0.0,
     };
-    if truck_min_area <= 0.0 && car_min_area <= 0.0 && base_truck_h <= 0.0 {
+    let base_bus_area = params
+        .bus_min_area
+        .unwrap_or(params.truck_min_area * DEFAULT_BUS_MIN_AREA_RATIO);
+    let base_bus_h = match params.frame_height {
+        Some(h) if h > 0 => {
+            let r = params
+                .bus_min_height_ratio
+                .unwrap_or(params.truck_min_height_ratio * DEFAULT_BUS_MIN_HEIGHT_RATIO_MULT);
+            if r > 0.0 {
+                (h as f64) * r
+            } else {
+                0.0
+            }
+        }
+        _ => 0.0,
+    };
+    let bus_conf_thr = params.bus_demote_conf.unwrap_or(DEFAULT_BUS_DEMOTE_CONF);
+    if params.truck_min_area <= 0.0
+        && params.car_min_area <= 0.0
+        && base_truck_h <= 0.0
+        && base_bus_area <= 0.0
+        && base_bus_h <= 0.0
+    {
         return dets;
     }
 
@@ -442,7 +542,7 @@ pub fn apply_size_heuristics(
         (Some(f), Some(n)) => Some(0.5 * (f + n)),
         _ => None,
     };
-    let persp_active = perspective_scaling
+    let persp_active = params.perspective_scaling
         && far.is_some()
         && near.is_some()
         && (near.unwrap() - far.unwrap()) >= MIN_PERSPECTIVE_SPAN_PX;
@@ -450,14 +550,24 @@ pub fn apply_size_heuristics(
     for det in &mut dets {
         let y2 = det.xyxy[3] as f64;
         let lin = if persp_active {
-            perspective_linear_scale_for_y(y2, far, mid, near, scale_far, scale_near, true)
+            perspective_linear_scale_for_y(
+                y2,
+                far,
+                mid,
+                near,
+                params.scale_far,
+                params.scale_near,
+                true,
+            )
         } else {
             1.0
         };
         let area_scale = lin * lin;
-        let eff_truck_area = truck_min_area * area_scale;
-        let eff_car_area = car_min_area * area_scale;
+        let eff_truck_area = params.truck_min_area * area_scale;
+        let eff_car_area = params.car_min_area * area_scale;
         let eff_truck_h = base_truck_h * lin;
+        let eff_bus_area = base_bus_area * area_scale;
+        let eff_bus_h = base_bus_h * lin;
 
         let w = (det.xyxy[2] - det.xyxy[0]).max(0.0) as f64;
         let h = (det.xyxy[3] - det.xyxy[1]).max(0.0) as f64;
@@ -474,9 +584,8 @@ pub fn apply_size_heuristics(
         }
         // 2. Truck/bus sweep second (softer gate for BUS than TRUCK pickup sweep)
         let demote_truck = if det.class_id == BUS_CLS {
-            ((eff_truck_area > 0.0 && area < 0.75 * eff_truck_area)
-                || (eff_truck_h > 0.0 && h < 0.85 * eff_truck_h))
-                && det.confidence < 0.70
+            ((eff_bus_area > 0.0 && area < eff_bus_area) || (eff_bus_h > 0.0 && h < eff_bus_h))
+                && det.confidence < bus_conf_thr
         } else if det.class_id == TRUCK_CLS {
             (eff_truck_area > 0.0 && area < eff_truck_area)
                 || (eff_truck_h > 0.0 && h < eff_truck_h)
@@ -490,7 +599,10 @@ pub fn apply_size_heuristics(
 
         det.effective_truck_min_area = eff_truck_area as f32;
         det.effective_truck_min_height = eff_truck_h as f32;
-        if persp_active && is_truck_cls(det.class_id) {
+        det.effective_bus_min_area = eff_bus_area as f32;
+        det.effective_bus_min_height = eff_bus_h as f32;
+        if persp_active && is_heavy_cls(det.class_id) {
+            det.perspective_heavy = true;
             det.perspective_truck = true;
         }
     }
@@ -1301,19 +1413,34 @@ pub fn postprocess_raw_with_car_min(
     scale_near_override: Option<f64>,
     truck_min_height_ratio_override: Option<f64>,
 ) -> Vec<Detection> {
+    let params = SizeHeuristicParams {
+        truck_min_area: truck_min_area_override.unwrap_or(cfg.truck_min_area),
+        car_min_area: car_min_area_override.unwrap_or(cfg.car_min_area),
+        truck_min_height_ratio: truck_min_height_ratio_override
+            .unwrap_or(cfg.truck_min_height_ratio),
+        bus_min_area: cfg.bus_min_area,
+        bus_min_height_ratio: cfg.bus_min_height_ratio,
+        bus_demote_conf: Some(cfg.bus_demote_conf),
+        frame_height: Some(orig_h),
+        perspective_scaling: cfg.perspective_scaling,
+        scale_far: scale_far_override.unwrap_or(cfg.scale_far),
+        scale_near: scale_near_override.unwrap_or(cfg.scale_near),
+    };
+    postprocess_raw_with_calibration(cfg, raw_f32, shape, orig_w, orig_h, zones, &params)
+}
+
+pub fn postprocess_raw_with_calibration(
+    cfg: &DetectorConfig,
+    raw_f32: &[f32],
+    shape: &[usize],
+    orig_w: u32,
+    orig_h: u32,
+    zones: &[CanonicalZone],
+    params: &SizeHeuristicParams,
+) -> Vec<Detection> {
     let mut dets = decode_predictions(cfg, raw_f32, shape, orig_w as f32, orig_h as f32);
     dets = suppress_duplicates_and_nested(dets, cfg.duplicate_iou);
-    dets = apply_size_heuristics(
-        dets,
-        truck_min_area_override.unwrap_or(cfg.truck_min_area),
-        car_min_area_override.unwrap_or(cfg.car_min_area),
-        truck_min_height_ratio_override.unwrap_or(cfg.truck_min_height_ratio),
-        Some(orig_h),
-        zones,
-        cfg.perspective_scaling,
-        scale_far_override.unwrap_or(cfg.scale_far),
-        scale_near_override.unwrap_or(cfg.scale_near),
-    );
+    dets = apply_size_heuristics_with_params(dets, params, zones);
     suppress_duplicates_and_nested(dets, cfg.duplicate_iou)
 }
 
@@ -1992,5 +2119,76 @@ mod tests {
         let bike_b = Detection::new([275.0, 305.0, 335.0, 375.0], 0.78, MOTOR_CLS);
         let out_two = suppress_duplicates_and_nested(vec![bike_a, bike_b], 0.45);
         assert_eq!(out_two.len(), 2);
+    }
+
+    #[test]
+    fn test_suppress_nested_bus_inside_truck() {
+        // Nested BUS strictly inside larger TRUCK with IoU < 0.45 and IoA == 1.0 (Pass B4 only).
+        let truck_big = Detection::new([100.0, 100.0, 400.0, 320.0], 0.80, TRUCK_CLS);
+        let bus_nested = Detection::new([220.0, 130.0, 380.0, 290.0], 0.75, BUS_CLS);
+        assert!(box_iou(truck_big.xyxy, bus_nested.xyxy) < 0.45);
+        assert!((box_ioa(bus_nested.xyxy, truck_big.xyxy) - 1.0).abs() < 1e-6);
+        let kept = suppress_duplicates_and_nested(vec![truck_big.clone(), bus_nested], 0.65);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].class_id, TRUCK_CLS);
+
+        // Reverse: nested TRUCK strictly inside larger BUS -> keeps BUS.
+        let bus_big = Detection::new([100.0, 100.0, 400.0, 320.0], 0.80, BUS_CLS);
+        let truck_nested = Detection::new([220.0, 130.0, 380.0, 290.0], 0.75, TRUCK_CLS);
+        let kept_rev = suppress_duplicates_and_nested(vec![bus_big, truck_nested], 0.65);
+        assert_eq!(kept_rev.len(), 1);
+        assert_eq!(kept_rev[0].class_id, BUS_CLS);
+
+        // Brief reference coordinates also collapse to larger TRUCK.
+        let bus_ref = Detection::new([200.0, 120.0, 380.0, 290.0], 0.75, BUS_CLS);
+        let kept_ref = suppress_duplicates_and_nested(vec![truck_big, bus_ref], 0.65);
+        assert_eq!(kept_ref.len(), 1);
+        assert_eq!(kept_ref[0].class_id, TRUCK_CLS);
+    }
+
+    #[test]
+    fn test_bus_min_area_override_and_fallback() {
+        let fb_params = SizeHeuristicParams {
+            truck_min_area: 12000.0,
+            car_min_area: 3000.0,
+            truck_min_height_ratio: 0.070,
+            bus_min_area: None,
+            bus_min_height_ratio: None,
+            bus_demote_conf: None,
+            frame_height: Some(720),
+            perspective_scaling: false,
+            scale_far: 0.42,
+            scale_near: 1.95,
+        };
+        let fb_bus = Detection::new([0.0, 0.0, 100.0, 150.0], 0.80, BUS_CLS);
+        let fb_out = apply_size_heuristics_with_params(vec![fb_bus], &fb_params, &[]);
+        assert!((fb_out[0].effective_bus_min_area - (0.75 * 12000.0) as f32).abs() < 1e-2);
+        assert!(
+            (fb_out[0].effective_bus_min_height - (0.85 * 0.070 * 720.0) as f32).abs() < 1e-2
+        );
+
+        let ov_params = SizeHeuristicParams {
+            truck_min_area: 12000.0,
+            car_min_area: 3000.0,
+            truck_min_height_ratio: 0.0,
+            bus_min_area: Some(20000.0),
+            bus_min_height_ratio: None,
+            bus_demote_conf: Some(0.70),
+            frame_height: Some(720),
+            perspective_scaling: false,
+            scale_far: 0.42,
+            scale_near: 1.95,
+        };
+        let bus_lo = Detection::new([0.0, 0.0, 150.0, 100.0], 0.60, BUS_CLS); // area 15000 < 20000, conf < 0.70
+        let bus_hi = Detection::new([0.0, 0.0, 150.0, 100.0], 0.75, BUS_CLS); // area 15000 < 20000, conf >= 0.70
+        let trk_lo = Detection::new([0.0, 0.0, 150.0, 100.0], 0.60, TRUCK_CLS); // area 15000 >= 12000
+        let ov_out =
+            apply_size_heuristics_with_params(vec![bus_lo, bus_hi, trk_lo], &ov_params, &[]);
+        assert_eq!(ov_out[0].class_id, CAR_CLS);
+        assert!(ov_out[0].reclassified);
+        assert_eq!(ov_out[1].class_id, BUS_CLS);
+        assert!(!ov_out[1].reclassified);
+        assert_eq!(ov_out[2].class_id, TRUCK_CLS);
+        assert!(!ov_out[2].reclassified);
     }
 }

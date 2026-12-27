@@ -1,4 +1,4 @@
-use crate::detector::{Detection, MOTOR_CLS, box_ioa, box_iou, is_truck_cls};
+use crate::detector::{Detection, MOTOR_CLS, box_ioa, box_iou, is_heavy_cls};
 
 #[derive(Debug, Clone)]
 pub struct TrackerConfig {
@@ -374,7 +374,7 @@ impl CBIoUTracker {
 
         let large_boxes: Vec<[f32; 4]> = dets
             .iter()
-            .filter(|d| is_truck_cls(d.class_id))
+            .filter(|d| is_heavy_cls(d.class_id))
             .map(|d| d.xyxy)
             .collect();
 
@@ -611,7 +611,7 @@ impl CBIoUTracker {
             .filter(|td| td.tracker_id >= 0)
             .map(|td| {
                 let is_motor = td.det.class_id == MOTOR_CLS || td.det.demoted_car;
-                let is_large = is_truck_cls(td.det.class_id);
+                let is_large = is_heavy_cls(td.det.class_id);
                 (td.det.xyxy, is_motor, is_large)
             })
             .collect();
