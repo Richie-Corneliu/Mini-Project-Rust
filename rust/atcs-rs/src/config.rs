@@ -1380,7 +1380,7 @@ ui:
         assert!((s.detector.tracker_config.minimum_iou_threshold_second_assoc - 0.40).abs() < 1e-6);
         assert_eq!(s.detector.bus_min_area, None);
         assert_eq!(s.detector.bus_min_height_ratio, None);
-        assert!((s.detector.bus_demote_conf - 0.70).abs() < 1e-6);
+        assert!((s.detector.bus_demote_conf - 1.0).abs() < 1e-6);
         assert_eq!(s.counter.overtake_max_dist_px, Some(120.0));
         assert_eq!(s.counter.overtake_min_frames, 4);
         assert_eq!(s.counter.overtake_max_angle_deg, 45.0);
@@ -1392,10 +1392,13 @@ ui:
         let nodes = load_nodes(&root.join("config").join("nodes.yaml")).unwrap();
         let n06 = nodes.iter().find(|n| n.id == "node_06").unwrap();
         assert_eq!(n06.scale_far, Some(0.22));
+        assert_eq!(n06.bus_min_area, Some(90000.0));
+        assert_eq!(n06.bus_min_height_ratio, Some(0.14));
         let n02 = nodes.iter().find(|n| n.id == "node_02").unwrap();
         assert_eq!(n02.scale_far, Some(0.3));
         assert_eq!(n02.scale_near, Some(2.1));
-        assert!(nodes.iter().all(|n| n.bus_min_area.is_none()));
+        assert_eq!(n02.bus_min_area, Some(16000.0));
+        assert_eq!(n02.bus_min_height_ratio, Some(0.06));
     }
 
     #[test]
@@ -1427,7 +1430,14 @@ bus_min_height_ratio: 0.09
         let root = detect_project_root(None);
         let nodes = load_nodes(&root.join("config").join("nodes.yaml")).unwrap();
         assert!(!nodes.is_empty());
-        assert!(nodes.iter().all(|n| n.bus_min_area.is_none()));
+        let n02 = nodes.iter().find(|n| n.id == "node_02").unwrap();
+        let n06 = nodes.iter().find(|n| n.id == "node_06").unwrap();
+        assert_eq!(n02.bus_min_area, Some(16000.0));
+        assert_eq!(n06.bus_min_area, Some(90000.0));
+        assert!(nodes
+            .iter()
+            .filter(|n| n.id != "node_02" && n.id != "node_06")
+            .all(|n| n.bus_min_area.is_none()));
     }
 
     #[test]

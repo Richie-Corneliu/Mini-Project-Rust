@@ -35,7 +35,7 @@ detector:
   car_min_area: 3000
   # bus_min_area: null          # optional override; defaults to 0.75 * truck_min_area
   # bus_min_height_ratio: null  # optional override; defaults to 0.85 * truck_min_height_ratio
-  bus_demote_conf: 0.70
+  bus_demote_conf: 1.0
   perspective_scaling: true
   scale_far: 0.42
   scale_near: 1.95
