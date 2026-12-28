@@ -1,6 +1,6 @@
 """Live AI-synced manual counter for ground-truth validation.
 
-Manual keys stay the original ones (q/w/l, Shift to decrement, r reset, ESC
+Manual keys stay the original ones (q/w/e/l, Shift to decrement, r reset, ESC
 quit) and mouse +/- buttons work inside each card. On top of that the window
 polls /api/v1/traffic-data once a second in a daemon thread, so the OpenCV
 loop never blocks on network I/O, and shows the AI delta plus live accuracy
@@ -37,16 +37,20 @@ except ImportError:   # launched as `python scripts/manual_counter.py`
                                            format_markdown, normalize_counts)
 
 # Manual-count key -> (BGR accent, canonical evaluate_accuracy key)
-CLASSES = (("motor", (64, 230, 0), "motor"),
-           ("mobil", (0, 208, 255), "mobil"),
-           ("bis/truk", (26, 26, 255), "truk_bus"))
+CLASSES = (
+    ("motor", (64, 230, 0), "motor"),
+    ("mobil", (0, 208, 255), "mobil"),
+    ("bus", (235, 99, 37), "bus"),
+    ("truk", (26, 26, 255), "truk"),
+)
 CLASS_NAMES = tuple(name for name, _, _ in CLASSES)
 CANON = tuple(canon for _, _, canon in CLASSES)
 
-KEYMAP_INC = {ord("q"): "motor", ord("w"): "mobil", ord("l"): "bis/truk"}
-KEYMAP_DEC = {ord("Q"): "motor", ord("W"): "mobil", ord("L"): "bis/truk"}
+KEYMAP_INC = {ord("q"): "motor", ord("w"): "mobil", ord("e"): "bus", ord("l"): "truk"}
+KEYMAP_DEC = {ord("Q"): "motor", ord("W"): "mobil", ord("E"): "bus", ord("L"): "truk"}
+CLASS_HOTKEYS = {"motor": "Q", "mobil": "W", "bus": "E", "truk": "L"}
 
-W, H = 720, 468
+W, H = 860, 468
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 _NODE_TOTAL_KEY = "__node__"
 _UNSET = object()
@@ -74,23 +78,33 @@ def zeros() -> dict:
 
 
 def _extract_node_counts(raw: dict) -> dict:
-    """Normalize backend node counts into canonical {motor, mobil, truk_bus} ints."""
+    """Normalize backend node counts into canonical {motor, mobil, bus, truk} ints."""
     if not isinstance(raw, dict):
         return zeros()
     norm = normalize_counts(raw)
-    truk_val = norm.get("truk_bus", 0)
-    if truk_val == 0:
-        for alias in ("truk/bus", "bis/truk", "truk", "truk_bus"):
-            if alias in raw and raw[alias] is not None:
-                try:
-                    truk_val = max(0, int(raw[alias]))
-                except (TypeError, ValueError):
-                    truk_val = 0
-                break
+    bus_raw = raw.get("bus")
+    if bus_raw is not None:
+        try:
+            bus_val = max(0, int(bus_raw))
+        except (TypeError, ValueError):
+            bus_val = 0
+    else:
+        bus_val = max(0, int(norm.get("bus", 0) or 0))
+    truk_val = None
+    for alias in ("truk", "truk/bus", "bis/truk", "truk_bus"):
+        if alias in raw and raw[alias] is not None:
+            try:
+                truk_val = max(0, int(raw[alias]))
+            except (TypeError, ValueError):
+                truk_val = 0
+            break
+    if truk_val is None:
+        truk_val = max(0, int(norm.get("truk", 0) or 0))
     return {
         "motor": max(0, int(norm.get("motor", 0) or 0)),
         "mobil": max(0, int(norm.get("mobil", 0) or 0)),
-        "truk_bus": max(0, int(truk_val)),
+        "bus": bus_val,
+        "truk": truk_val,
     }
 
 
@@ -207,6 +221,7 @@ def fetch_nodes_registry(api_url: str, timeout: float = HTTP_TIMEOUT) -> dict:
                 "nama": item.get("nama") or item["id"],
                 "motor": 0,
                 "mobil": 0,
+                "bus": 0,
                 "truk": 0,
                 "zones": item.get("zones") or [],
             }
@@ -861,7 +876,7 @@ def render(session: BenchmarkSession, now=None) -> np.ndarray:
 
     # ---- class cards --------------------------------------------
     gap, top = 14, 110
-    card_w = (W - 2 * margin - 2 * gap) // 3
+    card_w = (W - 2 * margin - (len(CLASSES) - 1) * gap) // len(CLASSES)
     card_h = 196
     peak = max([display_counts[n] for n in CLASS_NAMES] + [1])
 
@@ -872,11 +887,16 @@ def render(session: BenchmarkSession, now=None) -> np.ndarray:
         cv2.rectangle(img, (x, y), (x + card_w, y + card_h), (70, 82, 100), 1)
         cv2.rectangle(img, (x, y), (x + 6, y + card_h), color, -1)
 
-        _text(img, name.upper(), x + 18, y + 28, 0.55, color, 1)
+        _text(img, name.upper(), x + 16, y + 28, 0.55, color, 1)
+        hk = CLASS_HOTKEYS.get(name)
+        if hk:
+            hk_lbl = f"[{hk}]"
+            hk_w = _text_size(hk_lbl, 0.42, 1)[0]
+            _text(img, hk_lbl, x + card_w - 14 - hk_w, y + 27, 0.42, MUTED, 1)
         count = display_counts[name]
-        _text(img, str(count), x + 18, y + 82, 1.5, INK, 2)
+        _text(img, str(count), x + 16, y + 82, 1.5, INK, 2)
 
-        bar_x, bar_y, bar_w = x + 18, y + 98, card_w - 36
+        bar_x, bar_y, bar_w = x + 16, y + 98, card_w - 32
         cv2.rectangle(img, (bar_x, bar_y), (bar_x + bar_w, bar_y + 7),
                       (28, 34, 46), -1)
         fill = int(bar_w * count / peak)
@@ -886,11 +906,11 @@ def render(session: BenchmarkSession, now=None) -> np.ndarray:
 
         acc = rows.get(canon, {}).get("accuracy", 0.0)
         _text(img, f"AI: {delta.get(canon, 0)}  |  Acc: {acc:.1f}%",
-              x + 18, y + 130, 0.45, MUTED, 1)
+              x + 16, y + 130, 0.41, MUTED, 1)
 
-        btn_y, btn_h, btn_w = y + card_h - 44, 28, (card_w - 36 - 10) // 2
-        _button(img, "-", x + 18, btn_y, btn_w, btn_h, "dec", name, fg=color)
-        _button(img, "+", x + 18 + btn_w + 10, btn_y, btn_w, btn_h, "inc",
+        btn_y, btn_h, btn_w = y + card_h - 44, 28, (card_w - 32 - 10) // 2
+        _button(img, "-", x + 16, btn_y, btn_w, btn_h, "dec", name, fg=color)
+        _button(img, "+", x + 16 + btn_w + 10, btn_y, btn_w, btn_h, "inc",
                 name, fg=color)
 
     # ---- summary --------------------------------------------------
@@ -921,8 +941,8 @@ def render(session: BenchmarkSession, now=None) -> np.ndarray:
     _button(img, "[Z] ZONE", margin + 544, btn_y, 140, 38, "cycle_zone", fg=AMBER)
 
     toast = session.toast_text(now)
-    hint = toast or "q/w/l +1  SHIFT -1  Z/0-9 zone  SPACE start/stop  N node  S save  ESC quit"
-    _text(img, hint, margin, H - 14, 0.40, AMBER if toast else MUTED, 1)
+    hint = toast or "[Q] motor  [W] mobil  [E] bus  [L] truk  (SHIFT -1)  Z/0-9 zone  SPACE rec  N node  S save  ESC quit"
+    _text(img, hint, margin, H - 14, 0.39, AMBER if toast else MUTED, 1)
     return img
 
 

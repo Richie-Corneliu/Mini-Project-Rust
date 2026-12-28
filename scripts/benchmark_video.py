@@ -29,7 +29,7 @@ from src.core.zone_counter import ZoneCounter
 from src.ui.renderer import Renderer
 
 ROOT = Path(__file__).resolve().parents[1]
-COUNTER_LABELS = {2: "mobil", 3: "motor", 5: "truk/bus", 7: "truk/bus"}
+COUNTER_LABELS = {2: "mobil", 3: "motor", 5: "bus", 7: "truk"}
 NODE_COUNTER_KEYS = ("dedup_cooldown_sec", "dedup_radius_px", "min_displacement_px",
                      "class_window", "motor_lock_frames", "motor_flip_frames",
                      "car_lock_frames", "car_flip_frames", "cabin_iou",
@@ -37,8 +37,11 @@ NODE_COUNTER_KEYS = ("dedup_cooldown_sec", "dedup_radius_px", "min_displacement_
                      "ghost_ttl_frames", "ghost_radius_px", "max_stale_frames",
                      "allowed_directions", "flow_max_angle_deg",
                      "truck_confirm_frames", "truck_min_height_ratio",
+                     "bus_min_area", "bus_min_height_ratio",
+                     "bus_promote_max_aspect", "bus_truck_flip_frames",
                      "min_track_frames")
 NODE_DETECTOR_KEYS = ("car_min_area", "truck_min_area", "truck_min_height_ratio",
+                      "bus_min_area", "bus_min_height_ratio", "bus_demote_conf",
                       "perspective_scaling",
                       "y_ref_far", "y_ref_mid", "y_ref_near",
                       "scale_far", "scale_near")
@@ -69,9 +72,13 @@ def resolve_node_config(node_id=None, *, settings_path="config/settings.yaml",
     for key, value in (overrides or {}).items():
         if value is None:
             continue
-        section, name = (("counter", key) if key in NODE_COUNTER_KEYS
-                         else ("detector", key))
-        cfg.setdefault(section, {})[name] = value
+        sections = []
+        if key in NODE_COUNTER_KEYS:
+            sections.append("counter")
+        if key in NODE_DETECTOR_KEYS or not sections:
+            sections.append("detector")
+        for section in sections:
+            cfg.setdefault(section, {})[key] = value
     return cfg
 
 
@@ -100,6 +107,8 @@ def _area_summary(values):
 
 def run_video_benchmark(source, detector, counter, *, car_min_area=None,
                         truck_min_area=None, truck_min_height_ratio=None,
+                        bus_min_area=None, bus_min_height_ratio=None,
+                        bus_demote_conf=None,
                         conf=None, max_frames=None,
                         stride=1, save_video=None, renderer=None, gt=None,
                         scenario="", output_dir="logs/benchmarks", save_report=False):
@@ -122,9 +131,18 @@ def run_video_benchmark(source, detector, counter, *, car_min_area=None,
                 continue
             seen += 1
             detect = getattr(detector, "detect", detector)
-            raw = detect(frame, car_min_area=car_min_area,
-                         truck_min_area=truck_min_area,
-                         truck_min_height_ratio=truck_min_height_ratio)
+            detect_kwargs = dict(
+                car_min_area=car_min_area,
+                truck_min_area=truck_min_area,
+                truck_min_height_ratio=truck_min_height_ratio,
+            )
+            if bus_min_area is not None:
+                detect_kwargs["bus_min_area"] = bus_min_area
+            if bus_min_height_ratio is not None:
+                detect_kwargs["bus_min_height_ratio"] = bus_min_height_ratio
+            if bus_demote_conf is not None:
+                detect_kwargs["bus_demote_conf"] = bus_demote_conf
+            raw = detect(frame, **detect_kwargs)
             tracked = counter.track(raw, frame) if hasattr(counter, "track") else raw
             counter.update(tracked)
             processed += 1
@@ -170,9 +188,12 @@ def run_video_benchmark(source, detector, counter, *, car_min_area=None,
         if conf is not None and has_conf:
             detector.conf = detector_conf
     elapsed = time.perf_counter() - start
-    pred = {"motor": int(counter.total_by_class.get("motor", 0)),
-            "mobil": int(counter.total_by_class.get("mobil", 0)),
-            "truk_bus": int(counter.total_by_class.get("truk/bus", 0))}
+    pred = {
+        "motor": int(counter.total_by_class.get("motor", 0)),
+        "mobil": int(counter.total_by_class.get("mobil", 0)),
+        "bus": int(counter.total_by_class.get("bus", 0)),
+        "truk": int(counter.total_by_class.get("truk", counter.total_by_class.get("truk/bus", 0))),
+    }
     report = {"scenario": scenario, "frames_processed": processed,
               "elapsed_seconds": elapsed,
               "fps": processed / elapsed if elapsed else 0.0,
@@ -217,6 +238,11 @@ def main(argv=None):
     p.add_argument("--scenario", default="")
     p.add_argument("--car-min-area", type=float)
     p.add_argument("--truck-min-area", type=float)
+    p.add_argument("--bus-min-area", type=float)
+    p.add_argument("--bus-min-height-ratio", type=float)
+    p.add_argument("--bus-demote-conf", type=float)
+    p.add_argument("--bus-promote-max-aspect", type=float)
+    p.add_argument("--bus-truck-flip-frames", type=int)
     p.add_argument("--min-displacement-px", type=float)
     p.add_argument("--ghost-ttl-frames", type=int)
     p.add_argument("--ghost-radius-px", type=float)
@@ -225,13 +251,18 @@ def main(argv=None):
     p.add_argument("--stride", type=int, default=1)
     p.add_argument("--save-video")
     p.add_argument("--gt")
-    p.add_argument("--gt-counts", help="Motor,Mobil,Truk/Bus")
+    p.add_argument("--gt-counts", help="Motor,Mobil,Bus,Truk")
     p.add_argument("--output-dir", default="logs/benchmarks")
     p.add_argument("--save-report", action="store_true")
     a = p.parse_args(argv)
     cfg = resolve_node_config(a.node, settings_path=a.config, nodes_path=a.nodes,
                               overrides={"car_min_area": a.car_min_area,
                                          "truck_min_area": a.truck_min_area,
+                                         "bus_min_area": a.bus_min_area,
+                                         "bus_min_height_ratio": a.bus_min_height_ratio,
+                                         "bus_demote_conf": a.bus_demote_conf,
+                                         "bus_promote_max_aspect": a.bus_promote_max_aspect,
+                                         "bus_truck_flip_frames": a.bus_truck_flip_frames,
                                          "min_displacement_px": a.min_displacement_px,
                                          "ghost_ttl_frames": a.ghost_ttl_frames,
                                          "ghost_radius_px": a.ghost_radius_px,
@@ -246,6 +277,9 @@ def main(argv=None):
                         truck_min_area=dc.get("truck_min_area", 10500),
                         car_min_area=dc.get("car_min_area", 3000),
                         truck_min_height_ratio=dc.get("truck_min_height_ratio", 0.070),
+                        bus_min_area=dc.get("bus_min_area"),
+                        bus_min_height_ratio=dc.get("bus_min_height_ratio"),
+                        bus_demote_conf=dc.get("bus_demote_conf", 0.70),
                         perspective_scaling=dc.get("perspective_scaling", True),
                         y_ref_far=dc.get("y_ref_far"),
                         y_ref_mid=dc.get("y_ref_mid"),
@@ -260,6 +294,9 @@ def main(argv=None):
                         car_min_area=dc.get("car_min_area"),
                         truck_min_area=dc.get("truck_min_area"),
                         truck_min_height_ratio=dc.get("truck_min_height_ratio"),
+                        bus_min_area=dc.get("bus_min_area"),
+                        bus_min_height_ratio=dc.get("bus_min_height_ratio"),
+                        bus_demote_conf=dc.get("bus_demote_conf"),
                         conf=a.conf,
                         max_frames=a.max_frames, stride=a.stride,
                         save_video=a.save_video, gt=gt, scenario=a.scenario,

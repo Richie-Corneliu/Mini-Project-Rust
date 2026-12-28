@@ -4,16 +4,17 @@ Produces the Bab IV tables for the thesis: one row per vehicle class plus a
 Total row, with absolute error, signed difference and percentage accuracy.
 
 Counts come either from JSON files (--gt/--pred) or straight from the CLI
-(--gt-counts/--pred-counts in Motor,Mobil,Truk/Bus order). JSON is accepted in
+(--gt-counts/--pred-counts in Motor,Mobil,Bus,Truk order). JSON is accepted in
 any of the shapes this repo already writes: a flat {"motor": n, ...}, a
 stats_store snapshot {"counts": {...}}, or a manual_counter export
-{"motor": n, "mobil": n, "bis/truk": n}. Class aliases are normalized by
-`normalize_counts`, so "motorcycle", "car", "truk", "bis/truk" and "truk/bus"
-all land in the three canonical buckets.
+{"motor": n, "mobil": n, "bus": n, "truk": n}. Class aliases are normalized by
+`normalize_counts`, so "motorcycle", "car", "bis", "truk", "bis/truk" and
+"truk/bus" all land in the four canonical buckets (legacy combined keys map to
+"truk" with "bus": 0).
 
 Usage:
     python scripts/evaluate_accuracy.py --scenario "Malam Ramai" \
-        --gt-counts 842,356,78 --pred-counts 812,341,74
+        --gt-counts 842,356,28,50 --pred-counts 812,341,26,48
     python scripts/evaluate_accuracy.py --gt gt.json --pred pred.json \
         --output reports/akurasi.csv
 """
@@ -26,7 +27,7 @@ from pathlib import Path
 from typing import Iterable, Mapping
 
 # Canonical key -> label printed in the table.
-CLASSES = (("motor", "Motor"), ("mobil", "Mobil"), ("truk_bus", "Truk/Bus"))
+CLASSES = (("motor", "Motor"), ("mobil", "Mobil"), ("bus", "Bus"), ("truk", "Truk"))
 CLASS_KEYS = tuple(key for key, _ in CLASSES)
 TOTAL_LABEL = "Total Kendaraan"
 DEFAULT_TARGET = 90.0
@@ -36,14 +37,15 @@ ALIASES = {
     "motor": "motor", "motorcycle": "motor", "motorbike": "motor",
     "sepeda_motor": "motor",
     "mobil": "mobil", "car": "mobil", "mobil_penumpang": "mobil",
-    "truk_bus": "truk_bus", "truk/bus": "truk_bus", "bis/truk": "truk_bus",
-    "truk": "truk_bus", "truck": "truk_bus", "truck/bus": "truk_bus",
-    "bus": "truk_bus", "bis": "truk_bus",
+    "bus": "bus", "bis": "bus", "bus_besar": "bus", "bus_sedang": "bus",
+    "truk": "truk", "truck": "truk",
+    "truk_bus": "truk", "truk/bus": "truk", "bis/truk": "truk",
+    "truck/bus": "truk",
 }
 
 
 def normalize_counts(raw) -> dict:
-    """Any count mapping/sequence -> {"motor", "mobil", "truk_bus"} ints."""
+    """Any count mapping/sequence -> {"motor", "mobil", "bus", "truk"} ints."""
     out = {key: 0 for key in CLASS_KEYS}
     if raw is None:
         return out
@@ -144,11 +146,11 @@ def load_counts(path) -> dict:
 
 
 def parse_cli_counts(text: str) -> dict:
-    """'842,356,78' -> canonical dict, in Motor,Mobil,Truk/Bus order."""
+    """'842,356,28,50' -> canonical dict, in Motor,Mobil,Bus,Truk order."""
     parts = [p for p in str(text).replace(";", ",").split(",")]
     if len(parts) != len(CLASS_KEYS):
         raise ValueError(f"--counts needs {len(CLASS_KEYS)} values "
-                         f"(Motor,Mobil,Truk/Bus), got {len(parts)}")
+                         f"(Motor,Mobil,Bus,Truk), got {len(parts)}")
     return normalize_counts(parts)
 
 
@@ -176,8 +178,8 @@ def _parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         description="Evaluasi akurasi penghitungan lalu lintas AI vs manual")
     p.add_argument("--gt", help="JSON ground-truth counts")
     p.add_argument("--pred", help="JSON AI predicted counts")
-    p.add_argument("--gt-counts", help="Manual: Motor,Mobil,Truk/Bus")
-    p.add_argument("--pred-counts", help="AI: Motor,Mobil,Truk/Bus")
+    p.add_argument("--gt-counts", help="Manual: Motor,Mobil,Bus,Truk")
+    p.add_argument("--pred-counts", help="AI: Motor,Mobil,Bus,Truk")
     p.add_argument("--scenario", default="", help='Label, e.g. "Malam Ramai"')
     p.add_argument("--target", type=float, default=DEFAULT_TARGET,
                    help="Accuracy threshold in percent (default 90)")

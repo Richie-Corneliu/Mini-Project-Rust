@@ -18,8 +18,8 @@ def payload(nodes):
     return {"nodes": nodes}
 
 
-def node(motor=0, mobil=0, truk=0, nama="Simpang 01"):
-    return {"nama": nama, "motor": motor, "mobil": mobil, "truk": truk}
+def node(motor=0, mobil=0, bus=0, truk=0, nama="Simpang 01"):
+    return {"nama": nama, "motor": motor, "mobil": mobil, "bus": bus, "truk": truk}
 
 
 def fake_clock(start=1000.0):
@@ -48,8 +48,9 @@ def test_increment_decrement_clamped_and_reset():
         s.decrement(name)          # never goes negative
         assert s.counts[name] == 0
     s.increment("motor")
-    s.increment("bis/truk")
-    assert s.manual_total == 2
+    s.increment("bus")
+    s.increment("truk")
+    assert s.manual_total == 3
 
     s.start_session()
     s.reset()
@@ -64,24 +65,24 @@ def test_increment_decrement_clamped_and_reset():
 def test_session_lifecycle_baseline_delta_and_freeze():
     s, clock = make_session(node_id="simpang_01")
 
-    assert s.apply_payload(payload({"simpang_01": node(10, 5, 2)}))
+    assert s.apply_payload(payload({"simpang_01": node(10, 5, 1, 2)}))
     assert s.api_connected
-    assert s.ai_latest == {"motor": 10, "mobil": 5, "truk_bus": 2}
+    assert s.ai_latest == {"motor": 10, "mobil": 5, "bus": 1, "truk": 2}
     assert s.node_name == "Simpang 01"
     assert s.state == "IDLE"
     assert s.ai_delta() == mc.zeros()          # no baseline yet
 
     s.start_session()
     assert s.state == "RUNNING"
-    assert s.ai_baseline == {"motor": 10, "mobil": 5, "truk_bus": 2}
+    assert s.ai_baseline == {"motor": 10, "mobil": 5, "bus": 1, "truk": 2}
     clock[0] += 30
     assert s.elapsed_seconds() == pytest.approx(30)
 
-    s.apply_payload(payload({"simpang_01": node(18, 9, 5)}))
-    assert s.ai_delta() == {"motor": 8, "mobil": 4, "truk_bus": 3}
+    s.apply_payload(payload({"simpang_01": node(18, 9, 2, 5)}))
+    assert s.ai_delta() == {"motor": 8, "mobil": 4, "bus": 1, "truk": 3}
 
-    s.apply_payload(payload({"simpang_01": node(3, 1, 1)}))   # counters reset
-    assert s.ai_delta() == {"motor": 0, "mobil": 0, "truk_bus": 0}  # clamped
+    s.apply_payload(payload({"simpang_01": node(3, 1, 0, 1)}))   # counters reset
+    assert s.ai_delta() == {"motor": 0, "mobil": 0, "bus": 0, "truk": 0}  # clamped
 
     clock[0] += 30
     s.stop_session()
@@ -89,28 +90,28 @@ def test_session_lifecycle_baseline_delta_and_freeze():
     assert s.elapsed_seconds() == pytest.approx(60)
     frozen = s.elapsed_seconds()
 
-    s.apply_payload(payload({"simpang_01": node(18, 9, 5)}))
-    assert s.ai_delta() == {"motor": 0, "mobil": 0, "truk_bus": 0}  # frozen
+    s.apply_payload(payload({"simpang_01": node(18, 9, 2, 5)}))
+    assert s.ai_delta() == {"motor": 0, "mobil": 0, "bus": 0, "truk": 0}  # frozen
     assert s.elapsed_seconds() == pytest.approx(frozen)
 
     s.toggle_session()                          # STOPPED -> RUNNING again
     assert s.state == "RUNNING"
     # new baseline is the current live counter, so the delta restarts at zero
-    assert s.ai_baseline == {"motor": 18, "mobil": 9, "truk_bus": 5}
+    assert s.ai_baseline == {"motor": 18, "mobil": 9, "bus": 2, "truk": 5}
     assert s.ai_delta() == mc.zeros()
 
 
 def test_toggle_and_cycle_node_and_auto_select():
     s, _ = make_session()                       # node_id=None -> first sorted
-    two = payload({"simpang_02": node(1, 1, 1, "Dua"),
-                   "simpang_01": node(2, 2, 2, "Satu")})
+    two = payload({"simpang_02": node(1, 1, 1, 1, "Dua"),
+                   "simpang_01": node(2, 2, 2, 2, "Satu")})
     s.apply_payload(two)
     assert s.node_ids == ["simpang_01", "simpang_02"]
     assert s.node_id == "simpang_01"
 
     assert s.cycle_node() == "simpang_02"
     assert s.node_name == "Dua"
-    assert s.ai_latest == {"motor": 1, "mobil": 1, "truk_bus": 1}
+    assert s.ai_latest == {"motor": 1, "mobil": 1, "bus": 1, "truk": 1}
     assert s.cycle_node() == "simpang_01"       # wraps around
 
     s.toggle_session()                          # RUNNING
@@ -127,28 +128,29 @@ def test_toggle_and_cycle_node_and_auto_select():
 
 def test_live_report_matches_evaluate_accuracy():
     s, _ = make_session(node_id="simpang_01")
-    s.apply_payload(payload({"simpang_01": node(0, 0, 0)}))
+    s.apply_payload(payload({"simpang_01": node(0, 0, 0, 0)}))
     s.start_session()
-    s.apply_payload(payload({"simpang_01": node(10, 8, 4)}))
+    s.apply_payload(payload({"simpang_01": node(10, 8, 2, 4)}))
 
-    s.counts.update({"motor": 10, "mobil": 8, "bis/truk": 5})
+    s.counts.update({"motor": 10, "mobil": 8, "bus": 2, "truk": 5})
     rep = s.live_report()
 
     assert rep["scenario"] == "Live RTSP Validation"
-    assert rep["gt_total"] == 23 and rep["pred_total"] == 22
+    assert rep["gt_total"] == 25 and rep["pred_total"] == 24
     by_key = {r["key"]: r for r in rep["rows"]}
     assert by_key["motor"]["accuracy"] == pytest.approx(100.0)
     assert by_key["mobil"]["accuracy"] == pytest.approx(100.0)
-    assert by_key["truk_bus"]["accuracy"] == pytest.approx(80.0)   # 1 miss / 5
-    assert by_key["total"]["gt"] == 23 and by_key["total"]["pred"] == 22
-    assert rep["weighted_accuracy"] == pytest.approx((1 - 1 / 23) * 100)
-    assert rep["macro_accuracy"] == pytest.approx((100 + 100 + 80) / 3)
+    assert by_key["bus"]["accuracy"] == pytest.approx(100.0)
+    assert by_key["truk"]["accuracy"] == pytest.approx(80.0)   # 1 miss / 5
+    assert by_key["total"]["gt"] == 25 and by_key["total"]["pred"] == 24
+    assert rep["weighted_accuracy"] == pytest.approx((1 - 1 / 25) * 100)
+    assert rep["macro_accuracy"] == pytest.approx((100 + 100 + 100 + 80) / 4)
     assert rep["passed"] is True
 
-    s.counts.update({"motor": 10, "mobil": 8, "bis/truk": 10})
-    rep2 = s.live_report()                      # gt 28 vs pred 22 -> fail
-    assert rep2["gt_total"] == 28 and rep2["pred_total"] == 22
-    assert rep2["weighted_accuracy"] == pytest.approx((1 - 6 / 28) * 100)
+    s.counts.update({"motor": 10, "mobil": 8, "bus": 2, "truk": 10})
+    rep2 = s.live_report()                      # gt 30 vs pred 24 -> fail
+    assert rep2["gt_total"] == 30 and rep2["pred_total"] == 24
+    assert rep2["weighted_accuracy"] == pytest.approx((1 - 6 / 30) * 100)
     assert rep2["passed"] is False
 
 
@@ -165,11 +167,11 @@ def test_live_report_standalone_zero_counts():
 
 def test_save_report_writes_json_and_md(tmp_path):
     s, clock = make_session(node_id="simpang_01", scenario="Live RTSP Validation")
-    s.apply_payload(payload({"simpang_01": node(0, 0, 0)}))
+    s.apply_payload(payload({"simpang_01": node(0, 0, 0, 0)}))
     s.start_session()
     clock[0] += 125
-    s.apply_payload(payload({"simpang_01": node(4, 2, 1)}))
-    s.counts.update({"motor": 4, "mobil": 2, "bis/truk": 1})
+    s.apply_payload(payload({"simpang_01": node(4, 2, 1, 1)}))
+    s.counts.update({"motor": 4, "mobil": 2, "bus": 1, "truk": 1})
     s.stop_session()
 
     path = s.save_report(tmp_path, stamp="20261109_120000", quiet=True)
@@ -185,8 +187,8 @@ def test_save_report_writes_json_and_md(tmp_path):
     assert data["node_id"] == "simpang_01" and data["node_name"] == "Simpang 01"
     assert data["duration_sec"] == pytest.approx(125)
     assert data["api_connected"] is True
-    assert data["manual_counts"] == {"motor": 4, "mobil": 2, "bis/truk": 1}
-    assert data["ai_delta"] == {"motor": 4, "mobil": 2, "truk_bus": 1}
+    assert data["manual_counts"] == {"motor": 4, "mobil": 2, "bus": 1, "truk": 1}
+    assert data["ai_delta"] == {"motor": 4, "mobil": 2, "bus": 1, "truk": 1}
     assert data["report"]["weighted_accuracy"] == pytest.approx(100.0)
 
     text = md.read_text(encoding="utf-8")
@@ -217,10 +219,10 @@ def test_no_autosave_when_nothing_counted(tmp_path):
 @pytest.mark.parametrize("state", ["IDLE", "RUNNING", "STOPPED"])
 def test_render_headless_returns_bgr_frame(state):
     s, _ = make_session(node_id="simpang_01")
-    s.apply_payload(payload({"simpang_01": node(7, 3, 2)}))
+    s.apply_payload(payload({"simpang_01": node(7, 3, 1, 2)}))
     if state != "IDLE":
         s.start_session()
-        s.counts.update({"motor": 7, "mobil": 3, "bis/truk": 2})
+        s.counts.update({"motor": 7, "mobil": 3, "bus": 1, "truk": 2})
     if state == "STOPPED":
         s.stop_session()
     assert s.state == state
@@ -296,10 +298,12 @@ def test_handle_key_shortcuts(tmp_path):
     s, _ = make_session()
     assert handle_key(s, ord("q"), tmp_path) is True and s.counts["motor"] == 1
     assert handle_key(s, ord("w"), tmp_path) is True and s.counts["mobil"] == 1
-    assert handle_key(s, ord("l"), tmp_path) is True and s.counts["bis/truk"] == 1
+    assert handle_key(s, ord("e"), tmp_path) is True and s.counts["bus"] == 1
+    assert handle_key(s, ord("l"), tmp_path) is True and s.counts["truk"] == 1
     assert handle_key(s, ord("Q"), tmp_path) is True and s.counts["motor"] == 0
     assert handle_key(s, ord("W"), tmp_path) is True and s.counts["mobil"] == 0
-    assert handle_key(s, ord("L"), tmp_path) is True and s.counts["bis/truk"] == 0
+    assert handle_key(s, ord("E"), tmp_path) is True and s.counts["bus"] == 0
+    assert handle_key(s, ord("L"), tmp_path) is True and s.counts["truk"] == 0
     assert handle_key(s, ord("Q"), tmp_path) is True and s.counts["motor"] == 0
 
     handle_key(s, 32, tmp_path)
@@ -308,6 +312,13 @@ def test_handle_key_shortcuts(tmp_path):
     assert s.state == "STOPPED"
     handle_key(s, ord("r"), tmp_path)
     assert s.state == "IDLE"
+
+    handle_key(s, ord("e"), tmp_path)
+    handle_key(s, ord("l"), tmp_path)
+    handle_key(s, 32, tmp_path)
+    assert s.state == "RUNNING"
+    handle_key(s, ord("R"), tmp_path)
+    assert s.state == "IDLE" and s.counts == {name: 0 for name in CLASS_NAMES}
     assert handle_key(s, 27, tmp_path) is False     # ESC exits
 
 
@@ -335,39 +346,46 @@ def test_parse_args_defaults_and_overrides():
 
 
 def test_node_02_exact_payload_parsing_and_nodes_fallback(monkeypatch):
-    """Exact /api/v1/traffic-data parsing for node_02 across motor/mobil/truk
-    and slash aliases (truk/bus, bis/truk), plus /api/v1/nodes fallback and badge."""
+    """Exact /api/v1/traffic-data parsing for node_02 across motor/mobil/bus/truk
+    and legacy 3-class payloads without 'bus', plus /api/v1/nodes fallback and badge."""
     assert mc.POLL_SEC == pytest.approx(0.2)
 
     s, _ = make_session(node_id="node_02")
     assert s.apply_payload({
         "nodes": {
-            "node_01": {"nama": "Simpang Omnia", "motor": 5, "mobil": 2, "truk": 1},
-            "node_02": {"nama": "Underpass", "motor": 1200, "mobil": 500, "truk": 137},
+            "node_01": {"nama": "Simpang Omnia", "motor": 5, "mobil": 2, "bus": 1, "truk": 1},
+            "node_02": {"nama": "Underpass", "motor": 1200, "mobil": 500, "bus": 37, "truk": 100},
         }
     })
     assert s.node_id == "node_02"
     assert s.node_name == "Underpass"
-    assert s.ai_latest == {"motor": 1200, "mobil": 500, "truk_bus": 137}
+    assert s.ai_latest == {"motor": 1200, "mobil": 500, "bus": 37, "truk": 100}
     assert s.api_badge_text() == "API: ONLINE | NODE: 1837"
+
+    # Legacy 3-class payload without "bus" normalizes to bus=0, truk=<old>
+    s_legacy, _ = make_session(node_id="node_02")
+    assert s_legacy.apply_payload({
+        "nodes": {"node_02": {"nama": "Underpass", "motor": 10, "mobil": 4, "truk": 9}}
+    })
+    assert s_legacy.ai_latest == {"motor": 10, "mobil": 4, "bus": 0, "truk": 9}
 
     # Also supports explicit truk/bus or bis/truk keys
     s2, _ = make_session(node_id="node_02")
     assert s2.apply_payload({
         "nodes": {"node_02": {"nama": "Underpass", "motor": 10, "mobil": 4, "truk/bus": 3}}
     })
-    assert s2.ai_latest == {"motor": 10, "mobil": 4, "truk_bus": 3}
+    assert s2.ai_latest == {"motor": 10, "mobil": 4, "bus": 0, "truk": 3}
 
     s3, _ = make_session(node_id="node_02")
     assert s3.apply_payload({
         "nodes": {"node_02": {"nama": "Underpass", "motor": 11, "mobil": 5, "bis/truk": 2}}
     })
-    assert s3.ai_latest == {"motor": 11, "mobil": 5, "truk_bus": 2}
+    assert s3.ai_latest == {"motor": 11, "mobil": 5, "bus": 0, "truk": 2}
 
     # /api/v1/nodes fallback when /traffic-data returns empty nodes
     monkeypatch.setattr(mc, "fetch_traffic_data", lambda *a, **k: {"nodes": {}})
     monkeypatch.setattr(mc, "fetch_nodes_registry", lambda *a, **k: {
-        "nodes": {"node_02": {"nama": "Underpass", "motor": 0, "mobil": 0, "truk": 0}}
+        "nodes": {"node_02": {"nama": "Underpass", "motor": 0, "mobil": 0, "bus": 0, "truk": 0}}
     })
     s4, _ = make_session(node_id="node_02")
     assert s4.poll_once() is True
@@ -380,7 +398,7 @@ def test_space_and_reset_lock_immediate_backend_baseline(monkeypatch, tmp_path):
     and locks ai_baseline to that exact snapshot without mutating backend state."""
     backend_state = {
         "nodes": {
-            "node_02": {"nama": "Underpass", "motor": 1000, "mobil": 600, "truk": 237}
+            "node_02": {"nama": "Underpass", "motor": 1000, "mobil": 600, "bus": 37, "truk": 200}
         }
     }
     calls = []
@@ -398,41 +416,42 @@ def test_space_and_reset_lock_immediate_backend_baseline(monkeypatch, tmp_path):
     s, _ = make_session(api_url="http://127.0.0.1:8000", node_id="node_02")
     # Cached poll had older numbers before backend incremented
     s.apply_payload({
-        "nodes": {"node_02": {"nama": "Underpass", "motor": 995, "mobil": 598, "truk": 236}}
+        "nodes": {"node_02": {"nama": "Underpass", "motor": 995, "mobil": 598, "bus": 36, "truk": 200}}
     })
-    assert s.ai_latest == {"motor": 995, "mobil": 598, "truk_bus": 236}
+    assert s.ai_latest == {"motor": 995, "mobil": 598, "bus": 36, "truk": 200}
 
     # Pressing SPACE triggers immediate synchronous fetch with 0.3s timeout
     assert handle_key(s, 32, tmp_path) is True
     assert len(calls) == 1 and calls[0][1] == pytest.approx(0.3)
     assert s.state == "RUNNING"
-    assert s.ai_baseline == {"motor": 1000, "mobil": 600, "truk_bus": 237}
-    assert s.ai_delta() == {"motor": 0, "mobil": 0, "truk_bus": 0}
+    assert s.ai_baseline == {"motor": 1000, "mobil": 600, "bus": 37, "truk": 200}
+    assert s.ai_delta() == {"motor": 0, "mobil": 0, "bus": 0, "truk": 0}
     assert s.api_badge_text() == "API: ONLINE | NODE: 1837"
     # Backend state untouched (GET-only)
     assert backend_state["nodes"]["node_02"] == {
-        "nama": "Underpass", "motor": 1000, "mobil": 600, "truk": 237
+        "nama": "Underpass", "motor": 1000, "mobil": 600, "bus": 37, "truk": 200
     }
 
     # Subsequent backend increments show up cleanly as AI delta from 0
     backend_state["nodes"]["node_02"]["motor"] += 3
     backend_state["nodes"]["node_02"]["mobil"] += 2
+    backend_state["nodes"]["node_02"]["bus"] += 1
     backend_state["nodes"]["node_02"]["truk"] += 1
     assert s.poll_once() is True
-    assert s.ai_delta() == {"motor": 3, "mobil": 2, "truk_bus": 1}
+    assert s.ai_delta() == {"motor": 3, "mobil": 2, "bus": 1, "truk": 1}
 
     # Pressing 'r' resets local session and syncs fresh latest snapshot
     assert handle_key(s, ord("r"), tmp_path) is True
     assert s.state == "IDLE"
     assert s.ai_baseline is None and s.ai_delta() == mc.zeros()
-    assert s.ai_latest == {"motor": 1003, "mobil": 602, "truk_bus": 238}
+    assert s.ai_latest == {"motor": 1003, "mobil": 602, "bus": 38, "truk": 201}
 
 
 # ---- 7. per-zone manual counting & reporting ----------------------------
 
 def _node_02_multi_payload(
-    bri=(10, 4, 1),
-    stasiun=(20, 8, 2),
+    bri=(10, 4, 0, 1),
+    stasiun=(20, 8, 1, 2),
 ):
     return {
         "nodes": {
@@ -440,14 +459,15 @@ def _node_02_multi_payload(
                 "nama": "Underpass",
                 "motor": bri[0] + stasiun[0],
                 "mobil": bri[1] + stasiun[1],
-                "truk": bri[2] + stasiun[2],
+                "bus": bri[2] + stasiun[2],
+                "truk": bri[3] + stasiun[3],
                 "zones": [
                     {"id": "zone_1", "name": "museum BRI", "direction": "up", "color": "#22c55e"},
                     {"id": "zone_2", "name": "Bundaran Stasiun", "direction": "down", "color": "#38bdf8"},
                 ],
                 "by_direction": {
-                    "museum BRI": {"motor": bri[0], "mobil": bri[1], "truk": bri[2]},
-                    "Bundaran Stasiun": {"motor": stasiun[0], "mobil": stasiun[1], "truk": stasiun[2]},
+                    "museum BRI": {"motor": bri[0], "mobil": bri[1], "bus": bri[2], "truk": bri[3]},
+                    "Bundaran Stasiun": {"motor": stasiun[0], "mobil": stasiun[1], "bus": stasiun[2], "truk": stasiun[3]},
                 },
             }
         }
@@ -456,19 +476,19 @@ def _node_02_multi_payload(
 
 def test_per_zone_ai_sync_mid_session_switching_and_totals(tmp_path):
     s, clock = make_session(node_id="node_02", zone_name="museum BRI")
-    assert s.apply_payload(_node_02_multi_payload(bri=(10, 4, 1), stasiun=(20, 8, 2)))
+    assert s.apply_payload(_node_02_multi_payload(bri=(10, 4, 0, 1), stasiun=(20, 8, 1, 2)))
     assert s.active_zone == "museum BRI"
     assert s.zone_names == ["museum BRI", "Bundaran Stasiun"]
-    assert s.ai_latest == {"motor": 10, "mobil": 4, "truk_bus": 1}
+    assert s.ai_latest == {"motor": 10, "mobil": 4, "bus": 0, "truk": 1}
     assert s.api_badge_text() == "API: ONLINE | ZONE: 15"
 
     # SPACE captures baselines for EVERY zone simultaneously
     assert handle_key(s, 32, tmp_path) is True
     clock[0] += 30
-    assert s.apply_payload(_node_02_multi_payload(bri=(13, 5, 1), stasiun=(25, 10, 3)))
+    assert s.apply_payload(_node_02_multi_payload(bri=(13, 5, 1, 1), stasiun=(25, 10, 1, 3)))
 
-    # Active zone delta only reflects museum BRI (+3 motor, +1 mobil, +0 truk)
-    assert s.ai_delta() == {"motor": 3, "mobil": 1, "truk_bus": 0}
+    # Active zone delta only reflects museum BRI (+3 motor, +1 mobil, +1 bus, +0 truk)
+    assert s.ai_delta() == {"motor": 3, "mobil": 1, "bus": 1, "truk": 0}
     handle_key(s, ord("q"), tmp_path)
     handle_key(s, ord("q"), tmp_path)
     handle_key(s, ord("q"), tmp_path)
@@ -478,7 +498,7 @@ def test_per_zone_ai_sync_mid_session_switching_and_totals(tmp_path):
     # Switch to zone 2 via number shortcut '2' while RUNNING
     assert handle_key(s, ord("2"), tmp_path) is True
     assert s.active_zone == "Bundaran Stasiun"
-    assert s.ai_delta() == {"motor": 5, "mobil": 2, "truk_bus": 1}
+    assert s.ai_delta() == {"motor": 5, "mobil": 2, "bus": 0, "truk": 1}
     assert s.manual_total == 0
     handle_key(s, ord("q"), tmp_path)
     assert s.manual_total == 1
@@ -486,9 +506,9 @@ def test_per_zone_ai_sync_mid_session_switching_and_totals(tmp_path):
     # Switch to ALL via '0' -> sums both zones manually and compares against node total AI delta
     assert handle_key(s, ord("0"), tmp_path) is True
     assert s.active_zone is None
-    assert s.view_counts(None) == {"motor": 4, "mobil": 1, "bis/truk": 0}
+    assert s.view_counts(None) == {"motor": 4, "mobil": 1, "bus": 0, "truk": 0}
     assert s.all_zones_total == 5
-    assert s.ai_delta() == {"motor": 8, "mobil": 3, "truk_bus": 1}
+    assert s.ai_delta() == {"motor": 8, "mobil": 3, "bus": 1, "truk": 1}
 
     # Cycle zone with 'z' wraps cleanly ALL -> museum BRI -> Bundaran Stasiun -> ALL
     assert handle_key(s, ord("z"), tmp_path) is True
@@ -526,13 +546,13 @@ def test_zone_id_resolution_and_clickable_zone_tabs(tmp_path):
 
 def test_save_report_per_zone_sanitized_and_markdown_breakdown(tmp_path):
     s, clock = make_session(node_id="node_02", zone_name="museum BRI")
-    assert s.apply_payload(_node_02_multi_payload(bri=(5, 2, 0), stasiun=(10, 4, 1)))
+    assert s.apply_payload(_node_02_multi_payload(bri=(5, 2, 0, 0), stasiun=(10, 4, 1, 1)))
     s.start_session()
     clock[0] += 60
-    assert s.apply_payload(_node_02_multi_payload(bri=(9, 4, 0), stasiun=(12, 5, 1)))
-    s.counts.update({"motor": 4, "mobil": 2, "bis/truk": 0})
+    assert s.apply_payload(_node_02_multi_payload(bri=(9, 4, 0, 0), stasiun=(12, 5, 1, 1)))
+    s.counts.update({"motor": 4, "mobil": 2, "bus": 0, "truk": 0})
     s.select_zone("Bundaran Stasiun")
-    s.counts.update({"motor": 2, "mobil": 1, "bis/truk": 0})
+    s.counts.update({"motor": 2, "mobil": 1, "bus": 0, "truk": 0})
     s.select_zone("museum BRI")
     s.stop_session()
 
@@ -540,14 +560,14 @@ def test_save_report_per_zone_sanitized_and_markdown_breakdown(tmp_path):
     assert json_path.name == "benchmark_node_02_museum_BRI_20261215_105000.json"
     data = json.loads(json_path.read_text(encoding="utf-8"))
     assert data["zone"] == "museum BRI"
-    assert data["manual_counts"] == {"motor": 4, "mobil": 2, "bis/truk": 0}
-    assert data["ai_delta"] == {"motor": 4, "mobil": 2, "truk_bus": 0}
+    assert data["manual_counts"] == {"motor": 4, "mobil": 2, "bus": 0, "truk": 0}
+    assert data["ai_delta"] == {"motor": 4, "mobil": 2, "bus": 0, "truk": 0}
     assert set(data["by_zone"]) == {"museum BRI", "Bundaran Stasiun"}
     assert data["by_zone"]["Bundaran Stasiun"]["manual_counts"] == {
-        "motor": 2, "mobil": 1, "bis/truk": 0
+        "motor": 2, "mobil": 1, "bus": 0, "truk": 0
     }
     assert data["by_zone"]["Bundaran Stasiun"]["ai_delta"] == {
-        "motor": 2, "mobil": 1, "truk_bus": 0
+        "motor": 2, "mobil": 1, "bus": 0, "truk": 0
     }
 
     md_text = json_path.with_suffix(".md").read_text(encoding="utf-8")

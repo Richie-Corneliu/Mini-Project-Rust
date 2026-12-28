@@ -21,8 +21,8 @@ import cv2
 import numpy as np
 
 WIB = timezone(timedelta(hours=7))
-BURST_CLASSES = ("mobil", "truk/bus")
-ALL_CLASSES = ("motor", "mobil", "truk/bus")
+BURST_CLASSES = ("mobil", "bus", "truk")
+ALL_CLASSES = ("motor", "mobil", "bus", "truk")
 
 
 def _load_api_key() -> str:
@@ -59,8 +59,12 @@ def _set_focus(base_url: str, target: str, headers: dict) -> None:
 def _extract_counts(node: dict) -> dict[str, int]:
     m = int(node.get("motor", 0))
     c = int(node.get("mobil", 0))
-    t = int(node.get("truk", node.get("truk/bus", 0)))
-    return {"motor": m, "mobil": c, "truk/bus": t, "total": m + c + t}
+    b = int(node.get("bus", 0))
+    t_raw = node.get("truk")
+    if t_raw is None:
+        t_raw = node.get("truk/bus", 0)
+    t = int(t_raw)
+    return {"motor": m, "mobil": c, "bus": b, "truk": t, "total": m + c + b + t}
 
 
 class _MjpegRecorder:
@@ -277,9 +281,9 @@ def run_audit(node_id: str, duration: float, base_url: str,
 
     actual_duration = max(time.monotonic() - t0, 1e-6)
     end_iso = datetime.now(WIB).isoformat(timespec="seconds")
-    net_delta = {k: end_counts[k] - start_counts[k] for k in ("motor", "mobil", "truk/bus", "total")}
+    net_delta = {k: end_counts[k] - start_counts[k] for k in (*ALL_CLASSES, "total")}
     hourly_scale = 3600.0 / actual_duration
-    hourly_rate = {k: round(net_delta[k] * hourly_scale, 1) for k in ("motor", "mobil", "truk/bus", "total")}
+    hourly_rate = {k: round(net_delta[k] * hourly_scale, 1) for k in (*ALL_CLASSES, "total")}
 
     report = {
         "node_id": node_id,
@@ -322,7 +326,7 @@ def run_audit(node_id: str, duration: float, base_url: str,
     print(f"JSON Log   : {json_path}")
     print("-" * 64)
     print(f"{'Kelas':<12} {'Start':>8} {'End':>8} {'Delta':>8} {'Rate/jam':>10}")
-    for k in ("motor", "mobil", "truk/bus", "total"):
+    for k in (*ALL_CLASSES, "total"):
         print(f"{k:<12} {start_counts[k]:>8} {end_counts[k]:>8} "
               f"{net_delta[k]:>+8} {hourly_rate[k]:>10.1f}")
     print("-" * 64)

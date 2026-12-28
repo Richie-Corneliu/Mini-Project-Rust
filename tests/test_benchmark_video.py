@@ -58,7 +58,7 @@ def test_run_video_benchmark_counts_handover_and_area_percentiles():
     report = run_video_benchmark([np.zeros((220, 220, 3), np.uint8) for _ in outputs],
                                  FakeDetector(outputs), counter)
     assert report["frames_processed"] == 4
-    assert report["counts"] == {"motor": 0, "mobil": 1, "truk_bus": 0}
+    assert report["counts"] == {"motor": 0, "mobil": 1, "bus": 0, "truk": 0}
     assert report["ghost_handovers"] == 1
     assert report["area_px_by_class"]["mobil"] == {
         "count": 3, "min": 400, "median": 400.0, "p90": 400.0, "max": 400}
@@ -72,7 +72,7 @@ def test_ground_truth_integration_and_report_files(tmp_path):
     outputs = [_dets([50, 50, 70, 70], cls=2, tid=1)]
     report = run_video_benchmark([np.zeros((220, 220, 3), np.uint8)],
                                  FakeDetector(outputs), counter,
-                                 gt={"motor": 0, "mobil": 1, "truk_bus": 0},
+                                 gt={"motor": 0, "mobil": 1, "bus": 0, "truk": 0},
                                  scenario="synthetic", output_dir=tmp_path)
     assert report["accuracy"]["passed"] is True
     assert report["accuracy"]["weighted_accuracy"] == pytest.approx(100)
@@ -121,3 +121,54 @@ def test_resolve_node_config_and_run_forwards_height_ratio_and_confirm_frames(tm
         truck_min_height_ratio=cfg["detector"]["truck_min_height_ratio"],
     )
     assert seen_kwargs and seen_kwargs[0]["truck_min_height_ratio"] == pytest.approx(0.060)
+
+
+def test_resolve_node_config_and_run_forwards_bus_params(tmp_path):
+    settings = tmp_path / "settings.yaml"
+    nodes = tmp_path / "nodes.yaml"
+    settings.write_text(
+        "detector:\n  bus_min_area: 7000\n  bus_min_height_ratio: 0.055\n"
+        "  bus_demote_conf: 0.70\n"
+        "counter:\n  bus_promote_max_aspect: 3.0\n  bus_truck_flip_frames: 4\n"
+        "zones:\n- name: default\n  polygon: [[0, 0], [200, 0], [200, 200], [0, 200]]\n",
+        encoding="utf-8",
+    )
+    nodes.write_text(
+        "nodes:\n- id: node_02\n  bus_min_area: 8000\n  bus_min_height_ratio: 0.060\n"
+        "  bus_demote_conf: 0.65\n  bus_promote_max_aspect: 2.8\n  bus_truck_flip_frames: 5\n",
+        encoding="utf-8",
+    )
+    cfg = resolve_node_config("node_02", settings_path=settings, nodes_path=nodes,
+                              overrides={"bus_min_area": 8500})
+    assert cfg["detector"]["bus_min_area"] == 8500
+    assert cfg["counter"]["bus_min_area"] == 8500
+    assert cfg["detector"]["bus_min_height_ratio"] == pytest.approx(0.060)
+    assert cfg["counter"]["bus_min_height_ratio"] == pytest.approx(0.060)
+    assert cfg["detector"]["bus_demote_conf"] == pytest.approx(0.65)
+    assert cfg["counter"]["bus_promote_max_aspect"] == pytest.approx(2.8)
+    assert cfg["counter"]["bus_truck_flip_frames"] == 5
+
+    seen_kwargs = []
+
+    class _KwDetector(FakeDetector):
+        def detect(self, frame, **kwargs):
+            seen_kwargs.append(kwargs)
+            return super().detect(frame, **kwargs)
+
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [200, 0], [200, 200], [0, 200]], dtype=np.float32))
+    counter = ZoneCounter([zone], class_labels={2: "mobil", 3: "motor", 5: "bus", 7: "truk"},
+                          min_displacement_px=0, min_track_frames=1)
+    counter.track = lambda dets, frame: dets
+    outputs = [_dets([50, 50, 120, 120], cls=5, tid=1)]
+    report = run_video_benchmark(
+        [np.zeros((220, 220, 3), dtype=np.uint8)],
+        _KwDetector(outputs),
+        counter,
+        bus_min_area=cfg["detector"]["bus_min_area"],
+        bus_min_height_ratio=cfg["detector"]["bus_min_height_ratio"],
+        bus_demote_conf=cfg["detector"]["bus_demote_conf"],
+    )
+    assert report["counts"] == {"motor": 0, "mobil": 0, "bus": 1, "truk": 0}
+    assert seen_kwargs[0]["bus_min_area"] == 8500
+    assert seen_kwargs[0]["bus_min_height_ratio"] == pytest.approx(0.060)
+    assert seen_kwargs[0]["bus_demote_conf"] == pytest.approx(0.65)

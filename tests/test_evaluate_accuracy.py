@@ -13,27 +13,33 @@ from scripts.evaluate_accuracy import (accuracy_percent,
 
 
 def test_night_peak_scenario_above_target():
-    gt = {"motor": 842, "mobil": 356, "bis/truk": 78}     # manual_counter keys
-    pred = {"motor": 812, "mobil": 341, "truk/bus": 74}   # ZoneCounter keys
+    gt = {"motor": 842, "mobil": 356, "bus": 28, "truk": 50}
+    pred = {"motor": 812, "mobil": 341, "bus": 26, "truk": 48}
     report = compute_accuracy_report(gt, pred, "Malam Ramai")
 
     rows = {r["key"]: r for r in report["rows"]}
     assert rows["motor"]["abs_error"] == 30 and rows["motor"]["signed_diff"] == -30
     assert rows["mobil"]["abs_error"] == 15
-    assert rows["truk_bus"]["abs_error"] == 4
+    assert rows["bus"]["abs_error"] == 2
+    assert rows["truk"]["abs_error"] == 2
     assert round(rows["motor"]["accuracy"], 2) == 96.44
     assert round(rows["mobil"]["accuracy"], 2) == 95.79
-    assert round(rows["truk_bus"]["accuracy"], 2) == 94.87
+    assert round(rows["bus"]["accuracy"], 2) == 92.86
+    assert round(rows["truk"]["accuracy"], 2) == 96.00
 
     # total row = sum of the classes, weighted accuracy follows the totals
     assert rows["total"]["gt"] == 1276 and rows["total"]["pred"] == 1227
     assert round(report["weighted_accuracy"], 2) == 96.16
-    assert round(report["macro_accuracy"], 2) == 95.70
+    assert round(report["macro_accuracy"], 2) == round(
+        (rows["motor"]["accuracy"] + rows["mobil"]["accuracy"]
+         + rows["bus"]["accuracy"] + rows["truk"]["accuracy"]) / 4, 2)
     assert report["passed"] is True
 
     table = format_markdown(report)
     assert "Malam Ramai" in table
     assert "| Motor | 842 | 812 | 30 | -30 | 96.44 |" in table
+    assert "| Bus | 28 | 26 | 2 | -2 | 92.86 |" in table
+    assert "| Truk | 50 | 48 | 2 | -2 | 96.00 |" in table
     assert "Overall Weighted Accuracy: **96.16%**" in table
     assert "PASSED" in table
 
@@ -59,16 +65,23 @@ def test_edge_cases_zero_and_over_under_counting():
 
 
 def test_normalize_counts_and_cli_parsing():
-    assert normalize_counts({"motorcycle": 3, "car": 2, "truk": 1}) == {
-        "motor": 3, "mobil": 2, "truk_bus": 1}
+    assert normalize_counts({"motorcycle": 3, "car": 2, "bis": 4, "truk": 1}) == {
+        "motor": 3, "mobil": 2, "bus": 4, "truk": 1}
+    assert normalize_counts({"bus_besar": 2, "bus_sedang": 3, "truck": 5}) == {
+        "motor": 0, "mobil": 0, "bus": 5, "truk": 5}
+    # Legacy combined bucket maps to "truk" with "bus": 0
+    assert normalize_counts({"motor": 10, "mobil": 5, "truk/bus": 7}) == {
+        "motor": 10, "mobil": 5, "bus": 0, "truk": 7}
+    assert normalize_counts({"motor": 1, "mobil": 2, "bis/truk": 3}) == {
+        "motor": 1, "mobil": 2, "bus": 0, "truk": 3}
     assert normalize_counts({"counts": {"motor": 1}}) == {
-        "motor": 0, "mobil": 0, "truk_bus": 0}   # wrapper keys are not counts
-    assert normalize_counts(["7", "8", "9"]) == {
-        "motor": 7, "mobil": 8, "truk_bus": 9}
-    assert parse_cli_counts("842,356,78") == {
-        "motor": 842, "mobil": 356, "truk_bus": 78}
+        "motor": 0, "mobil": 0, "bus": 0, "truk": 0}   # wrapper keys are not counts
+    assert normalize_counts(["7", "8", "9", "10"]) == {
+        "motor": 7, "mobil": 8, "bus": 9, "truk": 10}
+    assert parse_cli_counts("842,356,28,50") == {
+        "motor": 842, "mobil": 356, "bus": 28, "truk": 50}
     assert normalize_counts({"motor": -4, "mobil": "x"}) == {
-        "motor": 0, "mobil": 0, "truk_bus": 0}
+        "motor": 0, "mobil": 0, "bus": 0, "truk": 0}
 
 
 def test_json_roundtrip_and_cli(tmp_path, capsys):
@@ -79,8 +92,8 @@ def test_json_roundtrip_and_cli(tmp_path, capsys):
     # stats_store snapshot shape must load too
     pred_path.write_text(json.dumps({"counts": {"motor": 116, "mobil": 57,
                                                 "truk": 19}}), encoding="utf-8")
-    assert load_counts(gt_path) == {"motor": 120, "mobil": 60, "truk_bus": 20}
-    assert load_counts(pred_path) == {"motor": 116, "mobil": 57, "truk_bus": 19}
+    assert load_counts(gt_path) == {"motor": 120, "mobil": 60, "bus": 0, "truk": 20}
+    assert load_counts(pred_path) == {"motor": 116, "mobil": 57, "bus": 0, "truk": 19}
 
     out_csv = tmp_path / "report.csv"
     code = main(["--gt", str(gt_path), "--pred", str(pred_path),
@@ -91,16 +104,21 @@ def test_json_roundtrip_and_cli(tmp_path, capsys):
     with open(out_csv, newline="", encoding="utf-8") as f:
         rows = list(csv.reader(f))
     assert rows[0][0] == "Kelas Kendaraan"
-    assert len(rows) == 5                     # header + 3 classes + total
+    assert len(rows) == 6                     # header + 4 classes + total
     assert rows[1][:3] == ["Motor", "120", "116"]
-    assert rows[4][0] == "Total Kendaraan"
-    assert rows[4][1:3] == ["200", "192"]
+    assert rows[3][:3] == ["Bus", "0", "0"]
+    assert rows[4][:3] == ["Truk", "20", "19"]
+    assert rows[5][0] == "Total Kendaraan"
+    assert rows[5][1:3] == ["200", "192"]
 
-    # CLI counts path + JSON output
+    # 4-value CLI counts path + JSON output
     out_json = tmp_path / "report.json"
-    assert main(["--gt-counts", "842,356,78", "--pred-counts", "812,341,74",
+    assert main(["--gt-counts", "842,356,28,50", "--pred-counts", "812,341,26,48",
                  "--output", str(out_json)]) == 0
     report = json.loads(out_json.read_text(encoding="utf-8"))
-    assert report["rows"][0]["class"] == "Motor"
+    assert [r["class"] for r in report["rows"]] == [
+        "Motor", "Mobil", "Bus", "Truk", "Total Kendaraan"]
     assert round(report["weighted_accuracy"], 2) == 96.16
+    assert round(report["macro_accuracy"], 2) == round(
+        sum(r["accuracy"] for r in report["rows"][:4]) / 4, 2)
     assert write_outputs(report, tmp_path / "sub" / "r.json").exists()
