@@ -13,8 +13,9 @@ use crate::config::{
     save_zones_entry,
 };
 use crate::detector::{
-    PreparedInput, RtdetrDetector, SceneLightingState, build_night_tonemap_lut,
-    filter_night_glare, postprocess_raw_with_car_min, prepare_input_into_with_lut,
+    PreparedInput, RtdetrDetector, SceneLightingState, SizeHeuristicParams,
+    build_night_tonemap_lut, filter_night_glare, postprocess_raw_with_calibration,
+    prepare_input_into_with_lut,
 };
 use crate::renderer::{RenderExtras, render_and_encode_jpeg_with_extras};
 use crate::state::{AppState, StopSignal, WorkerControlEvent};
@@ -509,6 +510,7 @@ async fn rollover_midnight(state: &AppState) {
         for st in map.values_mut() {
             st.motor = 0;
             st.mobil = 0;
+            st.bus = 0;
             st.truk = 0;
             st.by_direction.clear();
             st.hourly_counts.clear();
@@ -531,6 +533,7 @@ async fn build_daily_stats_doc(state: &AppState, date: &str) -> DailyStatsDoc {
         let counts = ClassCounts {
             motor: st.motor,
             mobil: st.mobil,
+            bus: st.bus,
             truk: st.truk,
         };
         nodes_doc.insert(
@@ -579,9 +582,59 @@ fn merge_direction_counts(
         let entry = out.entry(k.clone()).or_default();
         entry.motor += v.motor;
         entry.mobil += v.mobil;
+        entry.bus += v.bus;
         entry.truk += v.truk;
     }
     out
+}
+
+fn apply_bucket_delta(
+    bucket: &mut BucketCounts,
+    dir: &mut ClassCounts,
+    class_name: &str,
+    reattributed_from: Option<&str>,
+) {
+    if let Some(old_cls) = reattributed_from {
+        match old_cls {
+            "motor" => {
+                bucket.motor = bucket.motor.saturating_sub(1);
+                dir.motor = dir.motor.saturating_sub(1);
+            }
+            "mobil" => {
+                bucket.mobil = bucket.mobil.saturating_sub(1);
+                dir.mobil = dir.mobil.saturating_sub(1);
+            }
+            "bus" => {
+                bucket.bus = bucket.bus.saturating_sub(1);
+                dir.bus = dir.bus.saturating_sub(1);
+            }
+            "truk" | "truk/bus" => {
+                bucket.truk = bucket.truk.saturating_sub(1);
+                dir.truk = dir.truk.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    match class_name {
+        "motor" => {
+            bucket.motor += 1;
+            dir.motor += 1;
+        }
+        "mobil" => {
+            bucket.mobil += 1;
+            dir.mobil += 1;
+        }
+        "bus" => {
+            bucket.bus += 1;
+            dir.bus += 1;
+        }
+        "truk" | "truk/bus" => {
+            bucket.truk += 1;
+            dir.truk += 1;
+        }
+        _ => {}
+    }
+    bucket.total = bucket.motor + bucket.mobil + bucket.bus + bucket.truk;
 }
 
 fn resolve_points_update_zone(
@@ -668,6 +721,11 @@ async fn run_node_worker(
     zc_cfg.car_lock_frames = settings.counter.car_lock_frames;
     zc_cfg.car_flip_frames = settings.counter.car_flip_frames;
     zc_cfg.truck_confirm_frames = settings.counter.truck_confirm_frames;
+    zc_cfg.bus_min_area = node.bus_min_area;
+    zc_cfg.bus_promote_area = node.bus_min_area.map(|v| v * 1.25);
+    zc_cfg.bus_min_height_ratio = node.bus_min_height_ratio;
+    zc_cfg.bus_promote_max_aspect = settings.counter.bus_promote_max_aspect;
+    zc_cfg.bus_truck_flip_frames = settings.counter.bus_truck_flip_frames;
     zc_cfg.cabin_iou = settings.counter.cabin_iou;
     zc_cfg.cabin_area_ratio = settings.counter.cabin_area_ratio;
     zc_cfg.still_count_frames = settings.counter.still_count_frames;
@@ -724,14 +782,14 @@ async fn run_node_worker(
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
 
-    let (mut base_motor, mut base_mobil, mut base_truk, mut base_by_direction) = {
+    let (mut base_motor, mut base_mobil, mut base_bus, mut base_truk, mut base_by_direction) = {
         let mut map = state.inner.nodes_state.write().await;
         let st = map.entry(node_id.clone()).or_default();
         let hhmm = now_wib().format("%H:%M").to_string();
         if !st.session_starts.contains(&hhmm) {
             st.session_starts.push(hhmm);
         }
-        (st.motor, st.mobil, st.truk, st.by_direction.clone())
+        (st.motor, st.mobil, st.bus, st.truk, st.by_direction.clone())
     };
 
     let input_name: Arc<str> = Arc::from(coordinator.input_name.as_str());
@@ -785,6 +843,7 @@ async fn run_node_worker(
                 counted_buckets.clear();
                 base_motor = 0;
                 base_mobil = 0;
+                base_bus = 0;
                 base_truk = 0;
                 base_by_direction.clear();
                 glare_dropped_total = 0;
@@ -881,6 +940,8 @@ async fn run_node_worker(
         let sf = node.scale_far;
         let sn = node.scale_near;
         let tmhr = node.truck_min_height_ratio;
+        let bma = node.bus_min_area;
+        let bmhr = node.bus_min_height_ratio;
 
         let mut dets = tokio::task::spawn_blocking(move || {
             let buf = coord_clone.take_buf();
@@ -897,18 +958,26 @@ async fn run_node_worker(
             )
             .ok()?;
             let (raw_f32, shape) = coord_clone.infer_blocking(prep).ok()?;
-            Some(postprocess_raw_with_car_min(
+            let params = SizeHeuristicParams {
+                truck_min_area: tma.unwrap_or(det_cfg_clone.truck_min_area),
+                car_min_area: cma.unwrap_or(det_cfg_clone.car_min_area),
+                truck_min_height_ratio: tmhr.unwrap_or(det_cfg_clone.truck_min_height_ratio),
+                bus_min_area: bma.or(det_cfg_clone.bus_min_area),
+                bus_min_height_ratio: bmhr.or(det_cfg_clone.bus_min_height_ratio),
+                bus_demote_conf: Some(det_cfg_clone.bus_demote_conf),
+                frame_height: Some(h),
+                perspective_scaling: det_cfg_clone.perspective_scaling,
+                scale_far: sf.unwrap_or(det_cfg_clone.scale_far),
+                scale_near: sn.unwrap_or(det_cfg_clone.scale_near),
+            };
+            Some(postprocess_raw_with_calibration(
                 &det_cfg_clone,
                 &raw_f32,
                 &shape,
                 w,
                 h,
                 &zones_clone,
-                tma,
-                cma,
-                sf,
-                sn,
-                tmhr,
+                &params,
             ))
         })
         .await
@@ -943,6 +1012,7 @@ async fn run_node_worker(
         let cc = counter.class_counts();
         let tot_motor = base_motor + cc.motor;
         let tot_mobil = base_mobil + cc.mobil;
+        let tot_bus = base_bus + cc.bus;
         let tot_truk = base_truk + cc.truk;
         let occ = counter.occupancy;
 
@@ -954,6 +1024,7 @@ async fn run_node_worker(
             let st = map.entry(node_id.clone()).or_default();
             st.motor = tot_motor;
             st.mobil = tot_mobil;
+            st.bus = tot_bus;
             st.truk = tot_truk;
             st.by_direction = merge_direction_counts(&base_by_direction, &counter.counts_by_direction);
             st.occupancy = occ;
@@ -992,58 +1063,17 @@ async fn run_node_worker(
                         .hourly_counts
                         .entry(target_hk)
                         .or_insert_with(BucketCounts::default);
+                    let mut h_dir = hb.by_direction.remove(&ev.zone_name).unwrap_or_default();
+                    apply_bucket_delta(hb, &mut h_dir, &ev.class_name, ev.reattributed_from.as_deref());
+                    hb.by_direction.insert(ev.zone_name.clone(), h_dir);
+
                     let sb = st
                         .slot_counts
                         .entry(target_sk)
                         .or_insert_with(BucketCounts::default);
-                    let h_dir = hb.by_direction.entry(ev.zone_name.clone()).or_default();
-                    let s_dir = sb.by_direction.entry(ev.zone_name.clone()).or_default();
-
-                    if let Some(ref old_cls) = ev.reattributed_from {
-                        match old_cls.as_str() {
-                            "motor" => {
-                                hb.motor = hb.motor.saturating_sub(1);
-                                sb.motor = sb.motor.saturating_sub(1);
-                                h_dir.motor = h_dir.motor.saturating_sub(1);
-                                s_dir.motor = s_dir.motor.saturating_sub(1);
-                            }
-                            "mobil" => {
-                                hb.mobil = hb.mobil.saturating_sub(1);
-                                sb.mobil = sb.mobil.saturating_sub(1);
-                                h_dir.mobil = h_dir.mobil.saturating_sub(1);
-                                s_dir.mobil = s_dir.mobil.saturating_sub(1);
-                            }
-                            _ => {
-                                hb.truk = hb.truk.saturating_sub(1);
-                                sb.truk = sb.truk.saturating_sub(1);
-                                h_dir.truk = h_dir.truk.saturating_sub(1);
-                                s_dir.truk = s_dir.truk.saturating_sub(1);
-                            }
-                        }
-                    }
-
-                    match ev.class_name.as_str() {
-                        "motor" => {
-                            hb.motor += 1;
-                            sb.motor += 1;
-                            h_dir.motor += 1;
-                            s_dir.motor += 1;
-                        }
-                        "mobil" => {
-                            hb.mobil += 1;
-                            sb.mobil += 1;
-                            h_dir.mobil += 1;
-                            s_dir.mobil += 1;
-                        }
-                        _ => {
-                            hb.truk += 1;
-                            sb.truk += 1;
-                            h_dir.truk += 1;
-                            s_dir.truk += 1;
-                        }
-                    }
-                    hb.total = hb.motor + hb.mobil + hb.truk;
-                    sb.total = sb.motor + sb.mobil + sb.truk;
+                    let mut s_dir = sb.by_direction.remove(&ev.zone_name).unwrap_or_default();
+                    apply_bucket_delta(sb, &mut s_dir, &ev.class_name, ev.reattributed_from.as_deref());
+                    sb.by_direction.insert(ev.zone_name.clone(), s_dir);
                 }
             }
         }
@@ -1077,6 +1107,7 @@ async fn run_node_worker(
             let live_counts = ClassCounts {
                 motor: tot_motor,
                 mobil: tot_mobil,
+                bus: tot_bus,
                 truk: tot_truk,
             };
             let rgb_render = pkt.rgb.clone();
@@ -1160,13 +1191,50 @@ mod tests {
     #[test]
     fn test_merge_direction_counts() {
         let mut base = HashMap::new();
-        base.insert("Utara".to_string(), ClassCounts { motor: 4, mobil: 2, truk: 1 });
+        base.insert("Utara".to_string(), ClassCounts { motor: 4, mobil: 2, bus: 0, truk: 1 });
         let mut live = HashMap::new();
-        live.insert("Utara".to_string(), ClassCounts { motor: 3, mobil: 1, truk: 0 });
-        live.insert("Selatan".to_string(), ClassCounts { motor: 2, mobil: 0, truk: 1 });
+        live.insert("Utara".to_string(), ClassCounts { motor: 3, mobil: 1, bus: 0, truk: 0 });
+        live.insert("Selatan".to_string(), ClassCounts { motor: 2, mobil: 0, bus: 0, truk: 1 });
         let merged = merge_direction_counts(&base, &live);
-        assert_eq!(merged["Utara"], ClassCounts { motor: 7, mobil: 3, truk: 1 });
-        assert_eq!(merged["Selatan"], ClassCounts { motor: 2, mobil: 0, truk: 1 });
+        assert_eq!(merged["Utara"], ClassCounts { motor: 7, mobil: 3, bus: 0, truk: 1 });
+        assert_eq!(merged["Selatan"], ClassCounts { motor: 2, mobil: 0, bus: 0, truk: 1 });
+    }
+
+    #[test]
+    fn test_merge_direction_counts_includes_bus() {
+        let mut base = HashMap::new();
+        base.insert("Utara".to_string(), ClassCounts { motor: 2, mobil: 1, bus: 3, truk: 1 });
+        let mut live = HashMap::new();
+        live.insert("Utara".to_string(), ClassCounts { motor: 1, mobil: 2, bus: 4, truk: 0 });
+        let merged = merge_direction_counts(&base, &live);
+        assert_eq!(merged["Utara"], ClassCounts { motor: 3, mobil: 3, bus: 7, truk: 1 });
+    }
+
+    #[test]
+    fn test_reattribution_truk_to_bus_bucket_no_underflow() {
+        let mut bucket = BucketCounts {
+            motor: 5,
+            mobil: 3,
+            bus: 0,
+            truk: 1,
+            total: 9,
+            by_direction: HashMap::new(),
+        };
+        let mut dir = ClassCounts { motor: 5, mobil: 3, bus: 0, truk: 1 };
+        apply_bucket_delta(&mut bucket, &mut dir, "bus", Some("truk"));
+        assert_eq!(bucket.truk, 0);
+        assert_eq!(bucket.bus, 1);
+        assert_eq!(bucket.total, 9);
+        assert_eq!(dir.truk, 0);
+        assert_eq!(dir.bus, 1);
+
+        // Second decrement on empty truk bucket saturates cleanly at 0 (no underflow)
+        apply_bucket_delta(&mut bucket, &mut dir, "bus", Some("truk/bus"));
+        assert_eq!(bucket.truk, 0);
+        assert_eq!(bucket.bus, 2);
+        assert_eq!(dir.truk, 0);
+        assert_eq!(dir.bus, 2);
+        assert_eq!(bucket.total, 10);
     }
 
     #[test]

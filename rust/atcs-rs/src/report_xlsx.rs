@@ -45,6 +45,7 @@ pub struct NodeReportInput {
     pub target_date: String,
     pub motor: u64,
     pub mobil: u64,
+    pub bus: u64,
     pub truk: u64,
     pub by_direction: HashMap<String, ClassCounts>,
     pub hourly_counts: HashMap<String, BucketCounts>,
@@ -528,12 +529,14 @@ fn reconcile_report(input: &NodeReportInput) -> ReconciledReport {
             let merged = ClassCounts {
                 motor: sd.motor.max(hd.motor),
                 mobil: sd.mobil.max(hd.mobil),
+                bus: sd.bus.max(hd.bus),
                 truk: sd.truk.max(hd.truk),
             };
             dir_totals.push(merged.total());
             let acc = dir_accum.entry(d.clone()).or_default();
             acc.motor += merged.motor;
             acc.mobil += merged.mobil;
+            acc.bus += merged.bus;
             acc.truk += merged.truk;
             if merged.total() > 0 {
                 hour_by_dir.insert(d.clone(), merged);
@@ -541,7 +544,7 @@ fn reconcile_report(input: &NodeReportInput) -> ReconciledReport {
         }
 
         let total = motor + mobil + truk;
-        let smp = compute_smp(motor, mobil, truk);
+        let smp = compute_smp(motor, mobil, 0, truk);
 
         if total > 0 {
             reconciled_hourly.insert(
@@ -549,6 +552,7 @@ fn reconcile_report(input: &NodeReportInput) -> ReconciledReport {
                 BucketCounts {
                     motor,
                     mobil,
+                    bus: 0,
                     truk,
                     total: total.max(hb.map_or(0, |b| b.total)),
                     by_direction: hour_by_dir,
@@ -608,6 +612,7 @@ fn reconcile_report(input: &NodeReportInput) -> ReconciledReport {
             ClassCounts {
                 motor: grand_motor,
                 mobil: grand_mobil,
+                bus: 0,
                 truk: grand_truk,
             },
         )]
@@ -622,6 +627,7 @@ fn reconcile_report(input: &NodeReportInput) -> ReconciledReport {
                     ClassCounts {
                         motor: acc.motor.max(top.motor),
                         mobil: acc.mobil.max(top.mobil),
+                        bus: acc.bus.max(top.bus),
                         truk: acc.truk.max(top.truk),
                     },
                 )
@@ -1321,7 +1327,7 @@ fn build_detail_sheet(
                 for dname in ordered_slot_dirs(&bucket, &report.directions) {
                     let dc = &bucket.by_direction[&dname];
                     let dtot = dc.total();
-                    let dsmp = compute_smp(dc.motor, dc.mobil, dc.truk);
+                    let dsmp = compute_smp(dc.motor, dc.mobil, dc.bus, dc.truk);
                     hour_m += dc.motor;
                     hour_b += dc.mobil;
                     hour_t += dc.truk;
@@ -1346,7 +1352,7 @@ fn build_detail_sheet(
                 let bb = bucket.mobil;
                 let bt = bucket.truk;
                 let btot = bucket.total.max(bm + bb + bt);
-                let bsmp = compute_smp(bm, bb, bt);
+                let bsmp = compute_smp(bm, bb, 0, bt);
                 hour_m += bm;
                 hour_b += bb;
                 hour_t += bt;
@@ -1370,7 +1376,7 @@ fn build_detail_sheet(
 
         let hour_last_xl = r; // previous row r-1 is 1-based r
         let hour_tot = hour_m + hour_b + hour_t;
-        let hour_smp = compute_smp(hour_m, hour_b, hour_t);
+        let hour_smp = compute_smp(hour_m, hour_b, 0, hour_t);
         tot_m += hour_m;
         tot_b += hour_b;
         tot_t += hour_t;
@@ -1424,7 +1430,7 @@ fn build_detail_sheet(
 
     let last_xl = r; // previous row r-1 is 1-based r
     let grand_tot = tot_m + tot_b + tot_t;
-    let grand_smp = compute_smp(tot_m, tot_b, tot_t);
+    let grand_smp = compute_smp(tot_m, tot_b, 0, tot_t);
     ws.set_row_height(r, 22.0)?;
     ws.write_string_with_format(r, 0, "GRAND TOTAL (24 JAM)", &pal.total_label)?;
     ws.write_string_with_format(r, 1, "", &pal.total_label)?;
@@ -1589,7 +1595,7 @@ fn build_raw_sheet(
                 for dname in ordered_slot_dirs(&bucket, &report.directions) {
                     let dc = &bucket.by_direction[&dname];
                     let dtot = dc.total();
-                    let dsmp = compute_smp(dc.motor, dc.mobil, dc.truk);
+                    let dsmp = compute_smp(dc.motor, dc.mobil, dc.bus, dc.truk);
                     write_raw_row(
                         ws,
                         r,
@@ -1612,7 +1618,7 @@ fn build_raw_sheet(
                 let bb = bucket.mobil;
                 let bt = bucket.truk;
                 let btot = bucket.total.max(bm + bb + bt);
-                let bsmp = compute_smp(bm, bb, bt);
+                let bsmp = compute_smp(bm, bb, 0, bt);
                 write_raw_row(
                     ws,
                     r,
@@ -1722,6 +1728,7 @@ mod tests {
             ClassCounts {
                 motor: 1876,
                 mobil: 225,
+                bus: 0,
                 truk: 30,
             },
         );
@@ -1730,6 +1737,7 @@ mod tests {
             ClassCounts {
                 motor: 1127,
                 mobil: 228,
+                bus: 0,
                 truk: 25,
             },
         );
@@ -1741,6 +1749,7 @@ mod tests {
             ClassCounts {
                 motor: 477,
                 mobil: 39,
+                bus: 0,
                 truk: 6,
             },
         );
@@ -1749,6 +1758,7 @@ mod tests {
             ClassCounts {
                 motor: 312,
                 mobil: 45,
+                bus: 0,
                 truk: 3,
             },
         );
@@ -1757,6 +1767,7 @@ mod tests {
             BucketCounts {
                 motor: 789,
                 mobil: 84,
+                bus: 0,
                 truk: 9,
                 total: 882,
                 by_direction: s0745_dirs,
@@ -1769,6 +1780,7 @@ mod tests {
             ClassCounts {
                 motor: 883,
                 mobil: 110,
+                bus: 0,
                 truk: 14,
             },
         );
@@ -1777,6 +1789,7 @@ mod tests {
             ClassCounts {
                 motor: 479,
                 mobil: 109,
+                bus: 0,
                 truk: 14,
             },
         );
@@ -1785,6 +1798,7 @@ mod tests {
             BucketCounts {
                 motor: 1362,
                 mobil: 219,
+                bus: 0,
                 truk: 28,
                 total: 1609,
                 by_direction: s0800_dirs,
@@ -1797,6 +1811,7 @@ mod tests {
             ClassCounts {
                 motor: 516,
                 mobil: 76,
+                bus: 0,
                 truk: 10,
             },
         );
@@ -1805,6 +1820,7 @@ mod tests {
             ClassCounts {
                 motor: 336,
                 mobil: 74,
+                bus: 0,
                 truk: 8,
             },
         );
@@ -1813,6 +1829,7 @@ mod tests {
             BucketCounts {
                 motor: 852,
                 mobil: 150,
+                bus: 0,
                 truk: 18,
                 total: 1020,
                 by_direction: s0815_dirs,
@@ -1825,6 +1842,7 @@ mod tests {
             target_date: "2026-12-17".to_string(),
             motor: 3003,
             mobil: 453,
+            bus: 0,
             truk: 55,
             by_direction: by_dir,
             hourly_counts: HashMap::new(),
@@ -1862,6 +1880,7 @@ mod tests {
             ClassCounts {
                 motor: 120,
                 mobil: 40,
+                bus: 0,
                 truk: 5,
             },
         );
@@ -1871,6 +1890,7 @@ mod tests {
             target_date: "2026-12-17".to_string(),
             motor: 120,
             mobil: 40,
+            bus: 0,
             truk: 5,
             by_direction: by_dir,
             hourly_counts: HashMap::new(),
@@ -1892,6 +1912,7 @@ mod tests {
             target_date: "2026-12-17".to_string(),
             motor: 0,
             mobil: 0,
+            bus: 0,
             truk: 0,
             by_direction: HashMap::new(),
             hourly_counts: HashMap::new(),

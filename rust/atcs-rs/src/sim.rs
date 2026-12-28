@@ -58,7 +58,8 @@ impl SimVehicle {
         match self.class_id {
             MOTOR_CLS => "motor",
             CAR_CLS => "mobil",
-            BUS_CLS | TRUCK_CLS => "truk/bus",
+            BUS_CLS => "bus",
+            TRUCK_CLS => "truk",
             _ => "mobil",
         }
     }
@@ -67,6 +68,8 @@ impl SimVehicle {
         match self.class_id {
             MOTOR_CLS => "motor",
             CAR_CLS => "mobil",
+            BUS_CLS => "bus",
+            TRUCK_CLS => "truk",
             _ => "truk",
         }
     }
@@ -294,12 +297,14 @@ fn seed_demo_history(
     u64,
     u64,
     u64,
+    u64,
     HashMap<String, ClassCounts>,
     HashMap<String, BucketCounts>,
     HashMap<String, BucketCounts>,
 ) {
     let mut motor = 0u64;
     let mut mobil = 0u64;
+    let mut bus = 0u64;
     let mut truk = 0u64;
     let mut by_direction: HashMap<String, ClassCounts> = HashMap::new();
     let mut hourly: HashMap<String, BucketCounts> = HashMap::new();
@@ -313,16 +318,19 @@ fn seed_demo_history(
             let sk = format!("{h:02}:{m:02}");
             let bm = 45 + (rng.next_u64() % 55);
             let bb = 15 + (rng.next_u64() % 28);
+            let bbus = 1 + (rng.next_u64() % 4);
             let bt = 2 + (rng.next_u64() % 8);
             motor += bm;
             mobil += bb;
+            bus += bbus;
             truk += bt;
 
             let mut sb = BucketCounts {
                 motor: bm,
                 mobil: bb,
+                bus: bbus,
                 truk: bt,
-                total: bm + bb + bt,
+                total: bm + bb + bbus + bt,
                 by_direction: HashMap::new(),
             };
             if let Some(zn) = zone_names.first() {
@@ -331,12 +339,14 @@ fn seed_demo_history(
                     ClassCounts {
                         motor: bm,
                         mobil: bb,
+                        bus: bbus,
                         truk: bt,
                     },
                 );
                 let bd = by_direction.entry(zn.clone()).or_default();
                 bd.motor += bm;
                 bd.mobil += bb;
+                bd.bus += bbus;
                 bd.truk += bt;
             }
             slots.insert(sk, sb);
@@ -344,12 +354,13 @@ fn seed_demo_history(
             let hb = hourly.entry(hk.clone()).or_default();
             hb.motor += bm;
             hb.mobil += bb;
+            hb.bus += bbus;
             hb.truk += bt;
-            hb.total = hb.motor + hb.mobil + hb.truk;
+            hb.total = hb.motor + hb.mobil + hb.bus + hb.truk;
         }
     }
 
-    (motor, mobil, truk, by_direction, hourly, slots)
+    (motor, mobil, bus, truk, by_direction, hourly, slots)
 }
 
 pub fn start_simulated_workers(state: AppState, settings: Settings) {
@@ -451,7 +462,8 @@ async fn run_simulated_node(
     let zone_names: Vec<String> = zone_entries.iter().map(|z| z.name.clone()).collect();
 
     let mut rng = SimpleRng(0x9E37_79B9_7F4A_7C15 ^ (idx + 1).wrapping_mul(0xBF58_476D));
-    let (init_m, init_b, init_t, init_dir, init_h, init_s) = seed_demo_history(&mut rng, &zone_names);
+    let (init_m, init_b, init_bus, init_t, init_dir, init_h, init_s) =
+        seed_demo_history(&mut rng, &zone_names);
 
     let start_wall = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -470,6 +482,7 @@ async fn run_simulated_node(
         let st = map.entry(node_id.clone()).or_default();
         st.motor = init_m;
         st.mobil = init_b;
+        st.bus = init_bus;
         st.truk = init_t;
         st.by_direction = init_dir;
         st.hourly_counts = init_h;
@@ -516,6 +529,7 @@ async fn run_simulated_node(
                 if let Some(st) = map.get_mut(&node_id) {
                     st.motor = 0;
                     st.mobil = 0;
+                    st.bus = 0;
                     st.truk = 0;
                     st.by_direction.clear();
                     st.hourly_counts.clear();
@@ -570,7 +584,7 @@ async fn run_simulated_node(
         }
         vehicles.retain(|v| v.y > -v.h && v.y < h as f32 + v.h);
 
-        let (tot_motor, tot_mobil, tot_truk) = {
+        let (tot_motor, tot_mobil, tot_bus, tot_truk) = {
             let mut map = state.inner.nodes_state.write().await;
             if node_stop.is_cancelled() {
                 break;
@@ -602,6 +616,14 @@ async fn run_simulated_node(
                             h_dir.mobil += 1;
                             s_dir.mobil += 1;
                         }
+                        "bus" => {
+                            st.bus += 1;
+                            hb.bus += 1;
+                            sb.bus += 1;
+                            bd.bus += 1;
+                            h_dir.bus += 1;
+                            s_dir.bus += 1;
+                        }
                         _ => {
                             st.truk += 1;
                             hb.truk += 1;
@@ -611,8 +633,8 @@ async fn run_simulated_node(
                             s_dir.truk += 1;
                         }
                     }
-                    hb.total = hb.motor + hb.mobil + hb.truk;
-                    sb.total = sb.motor + sb.mobil + sb.truk;
+                    hb.total = hb.motor + hb.mobil + hb.bus + hb.truk;
+                    sb.total = sb.motor + sb.mobil + sb.bus + sb.truk;
                 }
             }
             st.occupancy = occ;
@@ -623,7 +645,7 @@ async fn run_simulated_node(
             st.recording = recording;
             st.diagnostics = show_diagnostics;
             st.frame_size = Some((w, h));
-            (st.motor, st.mobil, st.truk)
+            (st.motor, st.mobil, st.bus, st.truk)
         };
 
         let tel = &state.inner.telemetry;
@@ -645,6 +667,9 @@ async fn run_simulated_node(
                 draw_vehicle(&mut rgb, w, h, v);
                 let mut det = Detection::new(v.xyxy(), v.conf, v.class_id);
                 det.effective_truck_min_area = 14000.0;
+                if v.class_id == BUS_CLS {
+                    det.effective_bus_min_area = 10500.0;
+                }
                 tracked.push(TrackedDetection {
                     det,
                     tracker_id: v.id,
@@ -655,6 +680,7 @@ async fn run_simulated_node(
             let counts = ClassCounts {
                 motor: tot_motor,
                 mobil: tot_mobil,
+                bus: tot_bus,
                 truk: tot_truk,
             };
             let extras = RenderExtras {
@@ -709,11 +735,12 @@ mod tests {
         assert_eq!(bg.len(), 320 * 180 * 3);
         let mut rng = SimpleRng(12345);
         let zones = vec!["Utama".to_string()];
-        let (m, b, t, by_dir, hourly, _slots) = seed_demo_history(&mut rng, &zones);
+        let (m, b, bus, t, by_dir, hourly, _slots) = seed_demo_history(&mut rng, &zones);
         // Works at any hour including 00:xx
-        assert_eq!(m + b + t, by_dir.values().map(|c| c.total()).sum::<u64>());
+        assert_eq!(m + b + bus + t, by_dir.values().map(|c| c.total()).sum::<u64>());
         if hour_wib() != "00" {
-            assert!(m + b + t > 0);
+            assert!(m + b + bus + t > 0);
+            assert!(bus > 0);
             assert!(!hourly.is_empty());
         }
     }

@@ -2,8 +2,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::config::CanonicalZone;
 use crate::detector::{
-    CAR_CLS, DEFAULT_SCALE_FAR, DEFAULT_SCALE_NEAR, DEFAULT_TRUCK_MIN_HEIGHT_RATIO, MOTOR_CLS,
-    extract_polygon_y_bounds, is_truck_cls, perspective_linear_scale_for_y,
+    BUS_CLS, CAR_CLS, DEFAULT_BUS_MIN_AREA_RATIO, DEFAULT_BUS_MIN_HEIGHT_RATIO_MULT,
+    DEFAULT_SCALE_FAR, DEFAULT_SCALE_NEAR, DEFAULT_TRUCK_MIN_HEIGHT_RATIO, MOTOR_CLS, TRUCK_CLS,
+    extract_polygon_y_bounds, is_heavy_cls, perspective_linear_scale_for_y,
     perspective_scale_for_y,
 };
 use crate::stats::ClassCounts;
@@ -89,16 +90,21 @@ pub fn class_label(cls: i64) -> &'static str {
     match cls {
         2 => "mobil",
         3 => "motor",
-        5 | 7 => "truk/bus",
+        5 => "bus",
+        7 => "truk",
         _ => "unknown",
     }
 }
 
+pub fn is_heavy_label(label: &str) -> bool {
+    matches!(label, "bus" | "truk" | "truk/bus")
+}
+
 fn dir_bucket_key(label: &str) -> &str {
-    if label == "truk/bus" || label.starts_with("truk") {
-        "truk"
-    } else {
-        label
+    match label {
+        "bus" => "bus",
+        "truk" | "truk/bus" => "truk",
+        _ => label,
     }
 }
 
@@ -214,6 +220,11 @@ pub struct ZoneCounterConfig {
     pub truck_promote_max_aspect: f64,
     pub truck_confirm_frames: usize,
     pub truck_min_height_ratio: f64,
+    pub bus_min_area: Option<f64>,
+    pub bus_promote_area: Option<f64>,
+    pub bus_promote_max_aspect: f64,
+    pub bus_min_height_ratio: Option<f64>,
+    pub bus_truck_flip_frames: usize,
     pub scale_far: f64,
     pub scale_near: f64,
     pub motion_mode: String,
@@ -261,6 +272,11 @@ impl Default for ZoneCounterConfig {
             truck_promote_max_aspect: TRUCK_PROMOTE_MAX_ASPECT,
             truck_confirm_frames: TRUCK_CONFIRM_FRAMES,
             truck_min_height_ratio: DEFAULT_TRUCK_MIN_HEIGHT_RATIO,
+            bus_min_area: None,
+            bus_promote_area: None,
+            bus_promote_max_aspect: 3.0,
+            bus_min_height_ratio: None,
+            bus_truck_flip_frames: 4,
             scale_far: DEFAULT_SCALE_FAR,
             scale_near: DEFAULT_SCALE_NEAR,
             motion_mode: "legacy".to_string(),
@@ -409,10 +425,12 @@ pub struct ZoneCounter {
     class_hist: HashMap<i64, VecDeque<(i64, f32, f64, bool)>>,
     first_cls: HashMap<i64, Vec<i64>>,
     car_lock_latched: HashSet<i64>,
-    truck_lock_latched: HashSet<i64>,
+    heavy_lock_latched: HashSet<i64>,
     consec_valid_truck: HashMap<i64, usize>,
     consec_fast_truck: HashMap<i64, usize>,
-    last_truck_cls: HashMap<i64, i64>,
+    last_heavy_cls: HashMap<i64, i64>,
+    heavy_subclass_streak: HashMap<i64, (i64, usize)>,
+    heavy_reattrib_flipped: HashSet<i64>,
 
     prev: HashMap<i64, (f64, f64)>,
     vel: HashMap<i64, (f64, f64)>,
@@ -478,10 +496,12 @@ impl ZoneCounter {
             class_hist: HashMap::new(),
             first_cls: HashMap::new(),
             car_lock_latched: HashSet::new(),
-            truck_lock_latched: HashSet::new(),
+            heavy_lock_latched: HashSet::new(),
             consec_valid_truck: HashMap::new(),
             consec_fast_truck: HashMap::new(),
-            last_truck_cls: HashMap::new(),
+            last_heavy_cls: HashMap::new(),
+            heavy_subclass_streak: HashMap::new(),
+            heavy_reattrib_flipped: HashSet::new(),
             prev: HashMap::new(),
             vel: HashMap::new(),
             vel_sec: HashMap::new(),
@@ -593,10 +613,12 @@ impl ZoneCounter {
         self.class_hist.clear();
         self.first_cls.clear();
         self.car_lock_latched.clear();
-        self.truck_lock_latched.clear();
+        self.heavy_lock_latched.clear();
         self.consec_valid_truck.clear();
         self.consec_fast_truck.clear();
-        self.last_truck_cls.clear();
+        self.last_heavy_cls.clear();
+        self.heavy_subclass_streak.clear();
+        self.heavy_reattrib_flipped.clear();
         self.prev.clear();
         self.vel.clear();
         self.vel_sec.clear();
@@ -646,7 +668,8 @@ impl ZoneCounter {
         ClassCounts {
             motor: *self.total_by_class.get("motor").unwrap_or(&0),
             mobil: *self.total_by_class.get("mobil").unwrap_or(&0),
-            truk: *self.total_by_class.get("truk/bus").unwrap_or(&0),
+            bus: *self.total_by_class.get("bus").unwrap_or(&0),
+            truk: *self.total_by_class.get("truk").unwrap_or(&0),
         }
     }
 
@@ -852,8 +875,56 @@ impl ZoneCounter {
         longest
     }
 
+    fn resolve_heavy_subclass(&self, tid: i64, fallback: i64) -> i64 {
+        let default_cls = if is_heavy_cls(fallback) {
+            fallback
+        } else {
+            TRUCK_CLS
+        };
+        let Some(h) = self.class_hist.get(&tid) else {
+            return default_cls;
+        };
+        let max_area = h
+            .iter()
+            .filter(|&&(cls, _, _, _)| is_heavy_cls(cls))
+            .map(|&(_, _, area, _)| area)
+            .fold(0.0f64, f64::max)
+            .max(1.0);
+        let mut bus_score = (0.0f64, 0usize);
+        let mut truk_score = (0.0f64, 0usize);
+        for &(cls, conf, area, _) in h {
+            if !is_heavy_cls(cls) {
+                continue;
+            }
+            let w = (conf as f64) * (area / max_area).sqrt().clamp(0.35, 1.0);
+            if cls == BUS_CLS {
+                bus_score.0 += w;
+                bus_score.1 += 1;
+            } else {
+                truk_score.0 += w;
+                truk_score.1 += 1;
+            }
+        }
+        if bus_score.1 == 0 && truk_score.1 == 0 {
+            return default_cls;
+        }
+        match bus_score
+            .0
+            .partial_cmp(&truk_score.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+        {
+            std::cmp::Ordering::Greater => BUS_CLS,
+            std::cmp::Ordering::Less => TRUCK_CLS,
+            std::cmp::Ordering::Equal => match bus_score.1.cmp(&truk_score.1) {
+                std::cmp::Ordering::Greater => BUS_CLS,
+                std::cmp::Ordering::Less => TRUCK_CLS,
+                std::cmp::Ordering::Equal => default_cls,
+            },
+        }
+    }
+
     fn car_locked(&self, tid: i64) -> bool {
-        if self.truck_lock_latched.contains(&tid) {
+        if self.heavy_lock_latched.contains(&tid) {
             return false;
         }
         if self.car_lock_latched.contains(&tid) {
@@ -862,7 +933,7 @@ impl ZoneCounter {
         if self
             .first_cls
             .get(&tid)
-            .is_some_and(|fc| fc.iter().any(|&c| is_truck_cls(c)))
+            .is_some_and(|fc| fc.iter().any(|&c| is_heavy_cls(c)))
         {
             return false;
         }
@@ -895,15 +966,16 @@ impl ZoneCounter {
         {
             return MOTOR_CLS;
         }
-        if self.truck_lock_latched.contains(&tid) {
-            return *self.last_truck_cls.get(&tid).unwrap_or(&7);
+        if self.heavy_lock_latched.contains(&tid) {
+            let fb = *self.last_heavy_cls.get(&tid).unwrap_or(&TRUCK_CLS);
+            return self.resolve_heavy_subclass(tid, fb);
         }
         let opened_as_car = self
             .first_cls
             .get(&tid)
             .is_some_and(|fc| fc.first() == Some(&CAR_CLS));
-        if is_truck_cls(vote)
-            && (self.car_locked(tid) || (opened_as_car && !self.truck_lock_latched.contains(&tid)))
+        if is_heavy_cls(vote)
+            && (self.car_locked(tid) || (opened_as_car && !self.heavy_lock_latched.contains(&tid)))
         {
             return CAR_CLS;
         }
@@ -1062,7 +1134,7 @@ impl ZoneCounter {
                 if same_grp_hit || motor_nested_hit {
                     let uncertain_vel = self.age.get(&tid).copied().unwrap_or(0) < 2
                         || (nvx.hypot(nvy) < 1.0 && ovx.hypot(ovy) < 1.0);
-                    if stop_and_go && other_label == "truk/bus" && iou < 0.50 && uncertain_vel {
+                    if stop_and_go && is_heavy_label(other_label) && iou < 0.50 && uncertain_vel {
                         defer = true;
                         continue;
                     }
@@ -1282,9 +1354,23 @@ impl ZoneCounter {
         if self.car_lock_latched.contains(&old) {
             self.car_lock_latched.insert(new);
         }
-        if self.truck_lock_latched.contains(&old) {
-            self.truck_lock_latched.insert(new);
+        if self.heavy_lock_latched.contains(&old) {
+            self.heavy_lock_latched.insert(new);
             self.car_lock_latched.remove(&new);
+        }
+        if self.heavy_reattrib_flipped.contains(&old) {
+            self.heavy_reattrib_flipped.insert(new);
+        }
+        if let Some(&(s_cls, s_cnt)) = self.heavy_subclass_streak.get(&old) {
+            match self.heavy_subclass_streak.get(&new).copied() {
+                Some((n_cls, n_cnt)) if n_cls == s_cls => {
+                    self.heavy_subclass_streak.insert(new, (s_cls, n_cnt.max(s_cnt)));
+                }
+                None => {
+                    self.heavy_subclass_streak.insert(new, (s_cls, s_cnt));
+                }
+                _ => {}
+            }
         }
         if let Some(&v) = self.consec_valid_truck.get(&old) {
             let e = self.consec_valid_truck.entry(new).or_insert(0);
@@ -1302,8 +1388,8 @@ impl ZoneCounter {
                 .unwrap_or_else(|| prev_ent.map_or("non_motor", |p| p.group));
             self.record_counted_track(zi, new, grp, nb, now);
         }
-        if let Some(&lt) = self.last_truck_cls.get(&old) {
-            self.last_truck_cls.entry(new).or_insert(lt);
+        if let Some(&lt) = self.last_heavy_cls.get(&old) {
+            self.last_heavy_cls.entry(new).or_insert(lt);
         }
         if let Some(oh) = self.class_hist.get(&old).cloned() {
             let own: Vec<_> = self
@@ -1399,11 +1485,29 @@ impl ZoneCounter {
         if new_label == old_label {
             return None;
         }
-        if new_label == "truk/bus" && old_label == "mobil" && self.car_locked(tid) {
+        if is_heavy_label(&new_label) && old_label == "mobil" && self.car_locked(tid) {
             return None;
         }
-        if old_label == "truk/bus" && self.truck_lock_latched.contains(&tid) {
+        if is_heavy_label(&old_label)
+            && !is_heavy_label(&new_label)
+            && self.heavy_lock_latched.contains(&tid)
+        {
             return None;
+        }
+        if is_heavy_label(&old_label) && is_heavy_label(&new_label) {
+            if self.heavy_reattrib_flipped.contains(&tid) {
+                return None;
+            }
+            let min_flip = self.cfg.bus_truck_flip_frames.max(1);
+            let ok = self
+                .heavy_subclass_streak
+                .get(&tid)
+                .copied()
+                .is_some_and(|(s_cls, s_cnt)| s_cls == vote && s_cnt >= min_flip);
+            if !ok {
+                return None;
+            }
+            self.heavy_reattrib_flipped.insert(tid);
         }
         if new_label == "mobil" {
             self.car_lock_latched.insert(tid);
@@ -1420,12 +1524,14 @@ impl ZoneCounter {
         match dir_bucket_key(&old_label) {
             "motor" => db.motor = db.motor.saturating_sub(1),
             "mobil" => db.mobil = db.mobil.saturating_sub(1),
+            "bus" => db.bus = db.bus.saturating_sub(1),
             "truk" => db.truk = db.truk.saturating_sub(1),
             _ => {}
         }
         match dir_bucket_key(&new_label) {
             "motor" => db.motor += 1,
             "mobil" => db.mobil += 1,
+            "bus" => db.bus += 1,
             "truk" => db.truk += 1,
             _ => {}
         }
@@ -1843,6 +1949,7 @@ impl ZoneCounter {
         match dir_bucket_key(&label) {
             "motor" => db.motor += 1,
             "mobil" => db.mobil += 1,
+            "bus" => db.bus += 1,
             "truk" => db.truk += 1,
             _ => {}
         }
@@ -1975,10 +2082,12 @@ impl ZoneCounter {
             self.start.remove(&tid);
             self.first_cls.remove(&tid);
             self.car_lock_latched.remove(&tid);
-            self.truck_lock_latched.remove(&tid);
+            self.heavy_lock_latched.remove(&tid);
             self.consec_valid_truck.remove(&tid);
             self.consec_fast_truck.remove(&tid);
-            self.last_truck_cls.remove(&tid);
+            self.last_heavy_cls.remove(&tid);
+            self.heavy_subclass_streak.remove(&tid);
+            self.heavy_reattrib_flipped.remove(&tid);
             self.zone_still.remove(&tid);
             self.age.remove(&tid);
             self.missing.remove(&tid);
@@ -2034,7 +2143,7 @@ impl ZoneCounter {
         let truck_boxes: Vec<(usize, [f64; 4], i64)> = tracked
             .iter()
             .enumerate()
-            .filter(|(_, t)| is_truck_cls(t.det.class_id))
+            .filter(|(_, t)| is_heavy_cls(t.det.class_id))
             .map(|(j, t)| {
                 let b = t.det.xyxy;
                 (j, [b[0] as f64, b[1] as f64, b[2] as f64, b[3] as f64], t.tracker_id)
@@ -2115,7 +2224,7 @@ impl ZoneCounter {
                 fc.push(cls);
             }
             let fc_first_is_car = fc.first() == Some(&CAR_CLS);
-            let fc_has_truck = fc.iter().any(|&c| is_truck_cls(c));
+            let fc_has_heavy = fc.iter().any(|&c| is_heavy_cls(c));
 
             let is_demoted = td.det.demoted_car || td.det.reclassified;
             self.missing.remove(&tid);
@@ -2130,20 +2239,6 @@ impl ZoneCounter {
                 h.push_back((cls, conf, area, is_demoted));
             }
 
-            let eff_area = if td.det.effective_truck_min_area > 0.0 {
-                td.det.effective_truck_min_area as f64
-            } else {
-                self.cfg.truck_min_area * self.perspective_scale(bottom_pt.1)
-            };
-            let eff_h = if td.det.effective_truck_min_height > 0.0 {
-                td.det.effective_truck_min_height as f64
-            } else if self.cfg.truck_min_height_ratio > 0.0 {
-                (self.frame_height * self.cfg.truck_min_height_ratio)
-                    * self.linear_perspective_scale(bottom_pt.1)
-            } else {
-                0.0
-            };
-
             let approaching = self
                 .birth_y
                 .get(&tid)
@@ -2155,24 +2250,75 @@ impl ZoneCounter {
                 .zip(self.zone_y_mid)
                 .is_some_and(|(&by, y_mid)| by < y_mid);
 
-            if is_truck_cls(cls) {
-                self.last_truck_cls.insert(tid, cls);
-                let aspect_ok = aspect <= self.cfg.truck_promote_max_aspect;
+            if is_heavy_cls(cls) {
+                self.last_heavy_cls.insert(tid, cls);
+                let streak = match self.heavy_subclass_streak.get(&tid).copied() {
+                    Some((prev_cls, cnt)) if prev_cls == cls => (cls, cnt + 1),
+                    _ => (cls, 1),
+                };
+                self.heavy_subclass_streak.insert(tid, streak);
+
+                let (max_aspect, eff_area, eff_h, promote_area) = if cls == BUS_CLS {
+                    let base_bus_area = self
+                        .cfg
+                        .bus_min_area
+                        .unwrap_or(self.cfg.truck_min_area * DEFAULT_BUS_MIN_AREA_RATIO);
+                    let ea = if td.det.effective_bus_min_area > 0.0 {
+                        td.det.effective_bus_min_area as f64
+                    } else {
+                        base_bus_area * self.perspective_scale(bottom_pt.1)
+                    };
+                    let eh = if td.det.effective_bus_min_height > 0.0 {
+                        td.det.effective_bus_min_height as f64
+                    } else {
+                        self.cfg
+                            .bus_min_height_ratio
+                            .unwrap_or(
+                                self.cfg.truck_min_height_ratio * DEFAULT_BUS_MIN_HEIGHT_RATIO_MULT,
+                            )
+                            * self.frame_height
+                            * self.linear_perspective_scale(bottom_pt.1)
+                    };
+                    let pa = self.cfg.bus_promote_area.unwrap_or(base_bus_area * 1.25);
+                    (self.cfg.bus_promote_max_aspect, ea, eh, pa)
+                } else {
+                    let ea = if td.det.effective_truck_min_area > 0.0 {
+                        td.det.effective_truck_min_area as f64
+                    } else {
+                        self.cfg.truck_min_area * self.perspective_scale(bottom_pt.1)
+                    };
+                    let eh = if td.det.effective_truck_min_height > 0.0 {
+                        td.det.effective_truck_min_height as f64
+                    } else if self.cfg.truck_min_height_ratio > 0.0 {
+                        (self.frame_height * self.cfg.truck_min_height_ratio)
+                            * self.linear_perspective_scale(bottom_pt.1)
+                    } else {
+                        0.0
+                    };
+                    (
+                        self.cfg.truck_promote_max_aspect,
+                        ea,
+                        eh,
+                        self.cfg.truck_promote_area,
+                    )
+                };
+
+                let aspect_ok = aspect <= max_aspect;
                 let height_ok = eff_h <= 0.0 || h_box >= eff_h;
-                let is_large = area >= self.cfg.truck_promote_area && height_ok;
-                let is_valid_truck = aspect_ok && (td.det.perspective_truck || is_large);
-                let is_fast_truck = aspect_ok
+                let is_large = area >= promote_area && height_ok;
+                let is_valid_heavy = aspect_ok && (td.det.perspective_heavy || is_large);
+                let is_fast_heavy = aspect_ok
                     && eff_area > 0.0
                     && area >= 1.5 * eff_area
                     && (eff_h <= 0.0 || h_box >= 1.2 * eff_h);
 
-                let cvt = if is_valid_truck {
+                let cvt = if is_valid_heavy {
                     self.consec_valid_truck.get(&tid).copied().unwrap_or(0) + 1
                 } else {
                     0
                 };
                 self.consec_valid_truck.insert(tid, cvt);
-                let cft = if is_fast_truck {
+                let cft = if is_fast_heavy {
                     self.consec_fast_truck.get(&tid).copied().unwrap_or(0) + 1
                 } else {
                     0
@@ -2187,12 +2333,13 @@ impl ZoneCounter {
                         || (approaching && born_far)
                     {
                         self.car_lock_latched.remove(&tid);
-                        self.truck_lock_latched.insert(tid);
+                        self.heavy_lock_latched.insert(tid);
                     }
                 }
             } else {
                 self.consec_valid_truck.insert(tid, 0);
                 self.consec_fast_truck.insert(tid, 0);
+                self.heavy_subclass_streak.remove(&tid);
             }
 
             let track_age = self.age.get(&tid).copied().unwrap_or(0);
@@ -2201,10 +2348,10 @@ impl ZoneCounter {
                     .filter(|&&(c, _, _, dem)| c == CAR_CLS && !dem)
                     .count()
             });
-            if !self.truck_lock_latched.contains(&tid)
+            if !self.heavy_lock_latched.contains(&tid)
                 && !td.det.reclassified
                 && ((fc_first_is_car && track_age >= 2)
-                    || (!fc_has_truck && car_count >= self.cfg.car_lock_frames))
+                    || (!fc_has_heavy && car_count >= self.cfg.car_lock_frames))
             {
                 self.car_lock_latched.insert(tid);
             }
@@ -2814,6 +2961,7 @@ mod tests {
         det.raw_class_id = raw_cls;
         det.reclassified = reclassified;
         det.demoted_car = demoted_car;
+        det.perspective_heavy = perspective_truck;
         det.perspective_truck = perspective_truck;
         TrackedDetection { det, tracker_id: tid }
     }
@@ -2917,7 +3065,7 @@ mod tests {
                 false,
             );
         }
-        assert!(zc.truck_lock_latched.contains(&1));
+        assert!(zc.heavy_lock_latched.contains(&1));
         assert_eq!(zc.class_counts().truk, 1);
         assert_eq!(zc.class_counts().mobil, 0);
     }
@@ -2996,7 +3144,7 @@ mod tests {
             let by = 200.0 + f as f32 * 10.0;
             zc.update(&[td(1, [200.0, by, 380.0, by + 260.0], 5, 0.9)], f as f64 * 0.1, false);
         }
-        assert_eq!(zc.class_counts().truk, 1);
+        assert_eq!(zc.class_counts().bus, 1);
 
         // Fast car passes with high relative speed (20 px/frame) overlapping bus -> counts.
         for f in 6..10 {
@@ -3163,5 +3311,211 @@ mod tests {
         }
         assert_eq!(zc.total, 1);
         assert!(zc.suppressed_live_overlap >= 1);
+    }
+
+    #[test]
+    fn test_bus_and_truck_counted_separately_with_direction() {
+        let zones = vec![
+            make_zone("z1", "Utara", "up", vec![[0, 0], [400, 0], [400, 600], [0, 600]]),
+            make_zone("z2", "Selatan", "down", vec![[400, 0], [800, 0], [800, 600], [400, 600]]),
+        ];
+        let mut zc = ZoneCounter::new(&zones, ZoneCounterConfig::default());
+
+        for f in 0..4 {
+            let y_up = 300.0 - (f as f32) * 18.0;
+            let y_dn = 120.0 + (f as f32) * 18.0;
+            zc.update(
+                &[
+                    td(1, [100.0, y_up, 260.0, y_up + 120.0], BUS_CLS, 0.90),
+                    td(2, [480.0, y_dn, 640.0, y_dn + 140.0], TRUCK_CLS, 0.90),
+                ],
+                f as f64 * 0.1,
+                false,
+            );
+        }
+        assert_eq!(zc.total, 2);
+        let cc = zc.class_counts();
+        assert_eq!(cc.bus, 1);
+        assert_eq!(cc.truk, 1);
+        assert_eq!(zc.counts_by_direction["Utara"].bus, 1);
+        assert_eq!(zc.counts_by_direction["Utara"].truk, 0);
+        assert_eq!(zc.counts_by_direction["Selatan"].truk, 1);
+        assert_eq!(zc.counts_by_direction["Selatan"].bus, 0);
+    }
+
+    #[test]
+    fn test_heavy_lock_no_pingpong_on_brief_bus_flicker() {
+        let zones = vec![make_zone("z1", "Utama", "all", vec![[0, 0], [800, 0], [800, 800], [0, 800]])];
+        let cfg = ZoneCounterConfig {
+            bus_truck_flip_frames: 4,
+            class_window: 10,
+            ..Default::default()
+        };
+        let mut zc = ZoneCounter::new(&zones, cfg);
+
+        // 5 frames as TRUCK (200x160 = 32000px) -> locked as heavy "truk"
+        for f in 0..5 {
+            let y = 100.0 + (f as f32) * 15.0;
+            zc.update(
+                &[td_flags(
+                    7,
+                    [100.0, y, 300.0, y + 160.0],
+                    TRUCK_CLS,
+                    TRUCK_CLS,
+                    0.85,
+                    false,
+                    false,
+                    true,
+                )],
+                f as f64 * 0.1,
+                false,
+            );
+        }
+        assert!(zc.heavy_lock_latched.contains(&7));
+        assert_eq!(zc.class_counts().truk, 1);
+        assert_eq!(zc.class_counts().bus, 0);
+        assert_eq!(zc.reattributed_count, 0);
+
+        // 2 low-conf bus frames -> stays "truk", 0 reattrib
+        for f in 5..7 {
+            let y = 100.0 + (f as f32) * 15.0;
+            zc.update(
+                &[td_flags(
+                    7,
+                    [100.0, y, 300.0, y + 160.0],
+                    BUS_CLS,
+                    BUS_CLS,
+                    0.45,
+                    false,
+                    false,
+                    true,
+                )],
+                f as f64 * 0.1,
+                false,
+            );
+        }
+        assert_eq!(zc.class_counts().truk, 1);
+        assert_eq!(zc.class_counts().bus, 0);
+        assert_eq!(zc.reattributed_count, 0);
+
+        // 4 more consecutive high-conf bus frames (now 6 bus vs 4 truk in window=10) -> flips once to "bus"
+        for f in 7..11 {
+            let y = 100.0 + (f as f32) * 15.0;
+            zc.update(
+                &[td_flags(
+                    7,
+                    [100.0, y, 300.0, y + 160.0],
+                    BUS_CLS,
+                    BUS_CLS,
+                    0.95,
+                    false,
+                    false,
+                    true,
+                )],
+                f as f64 * 0.1,
+                false,
+            );
+        }
+        assert_eq!(zc.class_counts().bus, 1);
+        assert_eq!(zc.class_counts().truk, 0);
+        assert_eq!(zc.reattributed_count, 1);
+
+        // 5 consecutive truck frames -> must NOT flip back (max 1 heavy subclass flip per track)
+        for f in 11..16 {
+            let y = 100.0 + (f as f32) * 15.0;
+            zc.update(
+                &[td_flags(
+                    7,
+                    [100.0, y, 300.0, y + 160.0],
+                    TRUCK_CLS,
+                    TRUCK_CLS,
+                    0.95,
+                    false,
+                    false,
+                    true,
+                )],
+                f as f64 * 0.1,
+                false,
+            );
+        }
+        assert_eq!(zc.class_counts().bus, 1);
+        assert_eq!(zc.class_counts().truk, 0);
+        assert_eq!(zc.reattributed_count, 1);
+    }
+
+    #[test]
+    fn test_side_view_long_bus_aspect_2_6_promotes_to_heavy() {
+        let zones = vec![make_zone("z1", "Utama", "all", vec![[0, 0], [800, 0], [800, 800], [0, 800]])];
+        let cfg = ZoneCounterConfig {
+            bus_promote_max_aspect: 3.0,
+            truck_promote_max_aspect: 2.0,
+            ..Default::default()
+        };
+        let mut zc = ZoneCounter::new(&zones, cfg);
+
+        // w=260, h=100, aspect=2.6: BUS promotes & locks heavy; TRUCK fails 2.0 limit
+        for f in 0..5 {
+            let x = 100.0 + (f as f32) * 15.0;
+            zc.update(
+                &[
+                    td_flags(
+                        1,
+                        [x, 100.0, x + 260.0, 200.0],
+                        BUS_CLS,
+                        BUS_CLS,
+                        0.85,
+                        false,
+                        false,
+                        true,
+                    ),
+                    td_flags(
+                        2,
+                        [x, 300.0, x + 260.0, 400.0],
+                        TRUCK_CLS,
+                        TRUCK_CLS,
+                        0.85,
+                        false,
+                        false,
+                        true,
+                    ),
+                ],
+                f as f64 * 0.1,
+                false,
+            );
+        }
+        assert!(zc.heavy_lock_latched.contains(&1));
+        assert!(!zc.heavy_lock_latched.contains(&2));
+        assert_eq!(zc.class_counts().bus, 1);
+    }
+
+    #[test]
+    fn test_ghost_handover_bus_to_truck_no_double_count() {
+        let zones = vec![make_zone("z1", "Utama", "down", vec![[0, 0], [800, 0], [800, 800], [0, 800]])];
+        let mut zc = ZoneCounter::new(&zones, ZoneCounterConfig::default());
+
+        for f in 0..4 {
+            let y = 100.0 + (f as f32) * 16.0;
+            zc.update(
+                &[td(10, [150.0, y, 310.0, y + 120.0], BUS_CLS, 0.90)],
+                f as f64 * 0.1,
+                false,
+            );
+        }
+        assert_eq!(zc.total, 1);
+        assert_eq!(zc.class_counts().bus, 1);
+
+        // Counted bus vanishes for 2 frames, then reappears with new ID as TRUCK inside ghost radius/TTL
+        zc.update(&[], 0.4, false);
+        zc.update(&[], 0.5, false);
+        for f in 6..10 {
+            let y = 175.0 + ((f - 6) as f32) * 16.0;
+            zc.update(
+                &[td(11, [155.0, y, 315.0, y + 120.0], TRUCK_CLS, 0.90)],
+                f as f64 * 0.1,
+                false,
+            );
+        }
+        assert_eq!(zc.total, 1);
+        assert_eq!(zc.ghost_handovers, 1);
     }
 }

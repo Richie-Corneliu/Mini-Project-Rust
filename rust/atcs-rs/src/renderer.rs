@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, ImageEncoder};
 
+use crate::detector::BUS_CLS;
 use crate::stats::ClassCounts;
 use crate::tracker::TrackedDetection;
 use crate::zone_counter::{ZoneCounter, ZoneEntry, class_label};
@@ -372,13 +373,14 @@ fn class_color(label: &str) -> [u8; 3] {
     match label {
         "motor" => [0, 230, 64],
         "mobil" => [255, 208, 0],
-        "truk/bus" => [255, 26, 26],
+        "bus" => [37, 99, 235],
+        "truk" | "truk/bus" => [255, 26, 26],
         _ => [203, 213, 225],
     }
 }
 
 fn class_text_color(label: &str) -> [u8; 3] {
-    if label == "truk/bus" {
+    if matches!(label, "bus" | "truk" | "truk/bus") {
         [255, 255, 255]
     } else {
         HALO_COLOR
@@ -575,22 +577,31 @@ pub fn render_and_encode_jpeg_with_extras(
         fill_rect_alpha(&mut buf, w, h, x1 - 1, ty, x1 - 1 + tag_w, ty + 11, col, 1.0);
         draw_text(&mut buf, w, h, x1 + 2, ty + 2, &tag, class_text_color(lbl), 1);
 
-        if extras.show_diagnostics && td.det.effective_truck_min_area > 0.0 {
-            let dtag = format!("TMIN {}", td.det.effective_truck_min_area.round() as i32);
-            let dw = (dtag.len() as i32) * 6 + 6;
-            let dy = (y2 + 2).min(h as i32 - 12);
-            fill_rect_alpha(&mut buf, w, h, x1, dy, x1 + dw, dy + 10, [15, 23, 42], 0.72);
-            draw_text(&mut buf, w, h, x1 + 3, dy + 2, &dtag, [203, 213, 225], 1);
+        if extras.show_diagnostics {
+            let dtag = if td.det.class_id == BUS_CLS && td.det.effective_bus_min_area > 0.0 {
+                Some(format!("BMIN {}", td.det.effective_bus_min_area.round() as i32))
+            } else if td.det.effective_truck_min_area > 0.0 {
+                Some(format!("TMIN {}", td.det.effective_truck_min_area.round() as i32))
+            } else {
+                None
+            };
+            if let Some(dtag) = dtag {
+                let dw = (dtag.len() as i32) * 6 + 6;
+                let dy = (y2 + 2).min(h as i32 - 12);
+                fill_rect_alpha(&mut buf, w, h, x1, dy, x1 + dw, dy + 10, [15, 23, 42], 0.72);
+                draw_text(&mut buf, w, h, x1 + 3, dy + 2, &dtag, [203, 213, 225], 1);
+            }
         }
     }
 
     // 4. Top-left HUD pill
     let seg_m = format!("MTR {}  ", counts.motor);
     let seg_b = format!("MBL {}  ", counts.mobil);
+    let seg_bus = format!("BUS {}  ", counts.bus);
     let seg_t = format!("TRK {}  ", counts.truk);
     let seg_tot = format!("TOT {}", counts.total());
-    let line2_w = ((seg_m.len() + seg_b.len() + seg_t.len() + seg_tot.len()) as i32) * 6;
-    let hud_w = 340.max(line2_w + 18).min(w as i32 - 20);
+    let line2_w = ((seg_m.len() + seg_b.len() + seg_bus.len() + seg_t.len() + seg_tot.len()) as i32) * 6;
+    let hud_w = 390.max(line2_w + 18).min(w as i32 - 20);
     let hud_h = 54;
     fill_rect_alpha(&mut buf, w, h, 10, 10, 10 + hud_w, 10 + hud_h, [11, 17, 26], 0.76);
     draw_rect_outline(&mut buf, w, h, 10, 10, 10 + hud_w, 10 + hud_h, [38, 51, 69], 1);
@@ -600,7 +611,8 @@ pub fn render_and_encode_jpeg_with_extras(
     for (seg, scol) in [
         (&seg_m, class_color("motor")),
         (&seg_b, class_color("mobil")),
-        (&seg_t, class_color("truk/bus")),
+        (&seg_bus, class_color("bus")),
+        (&seg_t, class_color("truk")),
         (&seg_tot, [248, 250, 252]),
     ] {
         draw_text(&mut buf, w, h, hx, 36, seg, scol, 1);
@@ -667,6 +679,7 @@ mod tests {
         let counts = ClassCounts {
             motor: 3,
             mobil: 2,
+            bus: 1,
             truk: 1,
         };
         let jpg = render_and_encode_jpeg(
@@ -753,7 +766,7 @@ mod tests {
         let w = 640u32;
         let h = 360u32;
         let rgb = vec![24u8; (w * h * 3) as usize];
-        let counts = ClassCounts { motor: 1, mobil: 1, truk: 0 };
+        let counts = ClassCounts { motor: 1, mobil: 1, bus: 0, truk: 0 };
         let labels = HashMap::new();
         let mut det = Detection::new([120.0, 100.0, 220.0, 190.0], 0.88, CAR_CLS);
         det.effective_truck_min_area = 14000.0;
@@ -786,16 +799,20 @@ mod tests {
     fn test_traffic_light_palette_and_halo_outline() {
         assert_eq!(class_color("motor"), [0, 230, 64]);
         assert_eq!(class_color("mobil"), [255, 208, 0]);
+        assert_eq!(class_color("bus"), [37, 99, 235]);
+        assert_eq!(class_color("truk"), [255, 26, 26]);
         assert_eq!(class_color("truk/bus"), [255, 26, 26]);
         assert_eq!(class_text_color("motor"), HALO_COLOR);
         assert_eq!(class_text_color("mobil"), HALO_COLOR);
+        assert_eq!(class_text_color("bus"), [255, 255, 255]);
+        assert_eq!(class_text_color("truk"), [255, 255, 255]);
         assert_eq!(class_text_color("truk/bus"), [255, 255, 255]);
 
         let w = 200u32;
         let h = 200u32;
         let mut buf = vec![128u8; (w * h * 3) as usize];
         draw_rect_stroke(&mut buf, w, h, 49, 49, 101, 101, HALO_COLOR, 4);
-        draw_rect_stroke(&mut buf, w, h, 50, 50, 100, 100, class_color("truk/bus"), 2);
+        draw_rect_stroke(&mut buf, w, h, 50, 50, 100, 100, class_color("truk"), 2);
         let px = |x: u32, y: u32| -> [u8; 3] {
             let i = ((y * w + x) * 3) as usize;
             [buf[i], buf[i + 1], buf[i + 2]]
@@ -805,5 +822,50 @@ mod tests {
         assert_eq!(px(51, 75), [255, 26, 26]);
         assert_eq!(px(52, 75), HALO_COLOR);
         assert_eq!(px(53, 75), [128, 128, 128]);
+    }
+
+    #[test]
+    fn test_four_class_palette_and_bus_badge() {
+        assert_eq!(class_color("bus"), [37, 99, 235]);
+        assert_eq!(class_text_color("bus"), [255, 255, 255]);
+
+        let w = 640u32;
+        let h = 360u32;
+        let rgb = vec![30u8; (w * h * 3) as usize];
+        let mut bus_det = Detection::new([120.0, 100.0, 300.0, 220.0], 0.92, BUS_CLS);
+        bus_det.effective_bus_min_area = 9000.0;
+        let tracked = vec![TrackedDetection {
+            det: bus_det,
+            tracker_id: 42,
+        }];
+        let mut labels = HashMap::new();
+        labels.insert(42, "bus");
+        let counts = ClassCounts {
+            motor: 12,
+            mobil: 8,
+            bus: 3,
+            truk: 2,
+        };
+        let extras = RenderExtras {
+            show_diagnostics: true,
+            show_zone_labels: true,
+            ..Default::default()
+        };
+        let jpg = render_and_encode_jpeg_with_extras(
+            &rgb,
+            w,
+            h,
+            "Simpang Bus",
+            &[],
+            &tracked,
+            &labels,
+            &counts,
+            24.0,
+            25,
+            &extras,
+        )
+        .expect("4-class jpeg");
+        assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpg[jpg.len() - 2..], &[0xFF, 0xD9]);
     }
 }

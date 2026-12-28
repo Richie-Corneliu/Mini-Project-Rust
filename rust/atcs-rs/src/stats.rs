@@ -130,13 +130,15 @@ pub struct ClassCounts {
     pub motor: u64,
     #[serde(default)]
     pub mobil: u64,
+    #[serde(default)]
+    pub bus: u64,
     #[serde(default, alias = "truk/bus")]
     pub truk: u64,
 }
 
 impl ClassCounts {
     pub fn total(&self) -> u64 {
-        self.motor + self.mobil + self.truk
+        self.motor + self.mobil + self.bus + self.truk
     }
 }
 
@@ -146,6 +148,8 @@ pub struct BucketCounts {
     pub motor: u64,
     #[serde(default)]
     pub mobil: u64,
+    #[serde(default)]
+    pub bus: u64,
     #[serde(default, alias = "truk/bus")]
     pub truk: u64,
     #[serde(default)]
@@ -157,7 +161,7 @@ pub struct BucketCounts {
 impl BucketCounts {
     pub fn normalized(&self) -> Self {
         let mut out = self.clone();
-        out.total = out.total.max(out.motor + out.mobil + out.truk);
+        out.total = out.total.max(out.motor + out.mobil + out.bus + out.truk);
         out
     }
 }
@@ -199,10 +203,14 @@ impl DailyStatsDoc {
 
 pub const SMP_MOTOR: f64 = 0.25;
 pub const SMP_MOBIL: f64 = 1.0;
+pub const SMP_BUS: f64 = 1.3;
 pub const SMP_TRUK: f64 = 1.3;
 
-pub fn compute_smp(motor: u64, mobil: u64, truk: u64) -> f64 {
-    let raw = motor as f64 * SMP_MOTOR + mobil as f64 * SMP_MOBIL + truk as f64 * SMP_TRUK;
+pub fn compute_smp(motor: u64, mobil: u64, bus: u64, truk: u64) -> f64 {
+    let raw = motor as f64 * SMP_MOTOR
+        + mobil as f64 * SMP_MOBIL
+        + bus as f64 * SMP_BUS
+        + truk as f64 * SMP_TRUK;
     (raw * 10.0).round() / 10.0
 }
 
@@ -221,7 +229,7 @@ pub fn compute_peak_metrics(
 ) -> PeakMetrics {
     let mut best_hour: Option<(String, u64)> = None;
     for (hk, b) in hourly_counts {
-        let vol = b.total.max(b.motor + b.mobil + b.truk);
+        let vol = b.total.max(b.motor + b.mobil + b.bus + b.truk);
         if vol > 0
             && best_hour
                 .as_ref()
@@ -233,7 +241,7 @@ pub fn compute_peak_metrics(
 
     let mut best_slot: Option<(String, u64)> = None;
     for (sk, b) in slot_counts {
-        let vol = b.total.max(b.motor + b.mobil + b.truk);
+        let vol = b.total.max(b.motor + b.mobil + b.bus + b.truk);
         if vol > 0
             && best_slot
                 .as_ref()
@@ -248,7 +256,7 @@ pub fn compute_peak_metrics(
             let max_15m = slot_counts
                 .iter()
                 .filter(|(sk, _)| sk.len() >= 2 && &sk[..2] == hk.as_str())
-                .map(|(_, b)| b.total.max(b.motor + b.mobil + b.truk))
+                .map(|(_, b)| b.total.max(b.motor + b.mobil + b.bus + b.truk))
                 .max()
                 .unwrap_or(0);
             let phf = if max_15m > 0 {
@@ -512,6 +520,7 @@ mod tests {
                 counts: ClassCounts {
                     motor: 6,
                     mobil: 3,
+                    bus: 0,
                     truk: 1,
                 },
                 ..Default::default()
@@ -556,7 +565,7 @@ mod tests {
             "node_01".to_string(),
             NodeStatsDoc {
                 total: 5,
-                counts: ClassCounts { motor: 5, mobil: 0, truk: 0 },
+                counts: ClassCounts { motor: 5, mobil: 0, bus: 0, truk: 0 },
                 ..Default::default()
             },
         );
@@ -593,16 +602,16 @@ mod tests {
 
     #[test]
     fn test_compute_smp_and_peak_metrics() {
-        assert!((compute_smp(100, 50, 10) - 88.0).abs() < 1e-6);
-        assert!((compute_smp(0, 0, 0) - 0.0).abs() < 1e-6);
+        assert!((compute_smp(100, 50, 0, 10) - 88.0).abs() < 1e-6);
+        assert!((compute_smp(0, 0, 0, 0) - 0.0).abs() < 1e-6);
 
         let mut hourly = HashMap::new();
-        hourly.insert("08".to_string(), BucketCounts { motor: 20, mobil: 10, truk: 2, total: 32, by_direction: HashMap::new() });
-        hourly.insert("09".to_string(), BucketCounts { motor: 60, mobil: 30, truk: 10, total: 100, by_direction: HashMap::new() });
+        hourly.insert("08".to_string(), BucketCounts { motor: 20, mobil: 10, bus: 0, truk: 2, total: 32, by_direction: HashMap::new() });
+        hourly.insert("09".to_string(), BucketCounts { motor: 60, mobil: 30, bus: 0, truk: 10, total: 100, by_direction: HashMap::new() });
 
         let mut slots = HashMap::new();
-        slots.insert("09:00".to_string(), BucketCounts { motor: 30, mobil: 15, truk: 5, total: 50, by_direction: HashMap::new() });
-        slots.insert("09:15".to_string(), BucketCounts { motor: 30, mobil: 15, truk: 5, total: 50, by_direction: HashMap::new() });
+        slots.insert("09:00".to_string(), BucketCounts { motor: 30, mobil: 15, bus: 0, truk: 5, total: 50, by_direction: HashMap::new() });
+        slots.insert("09:15".to_string(), BucketCounts { motor: 30, mobil: 15, bus: 0, truk: 5, total: 50, by_direction: HashMap::new() });
 
         let pm = compute_peak_metrics(&slots, &hourly);
         assert_eq!(pm.peak_hour_label.as_deref(), Some("09:00"));
@@ -613,6 +622,22 @@ mod tests {
         let empty_pm = compute_peak_metrics(&HashMap::new(), &HashMap::new());
         assert_eq!(empty_pm.phf, None);
         assert_eq!(empty_pm.peak_hour_label, None);
+    }
+
+    #[test]
+    fn test_legacy_archive_without_bus_field_defaults_zero() {
+        let c1: ClassCounts = serde_json::from_str(r#"{"motor":10,"mobil":5,"truk":3}"#).unwrap();
+        assert_eq!(c1.bus, 0);
+        assert_eq!(c1.truk, 3);
+        assert_eq!(c1.total(), 18);
+
+        let c2: ClassCounts =
+            serde_json::from_str(r#"{"motor":10,"mobil":5,"truk/bus":3}"#).unwrap();
+        assert_eq!(c2.bus, 0);
+        assert_eq!(c2.truk, 3);
+        assert_eq!(c2.total(), 18);
+
+        assert!((compute_smp(10, 5, 2, 3) - 14.0).abs() < 1e-6);
     }
 
     #[test]
@@ -641,7 +666,7 @@ mod tests {
             "node_01".to_string(),
             NodeStatsDoc {
                 total: 12,
-                counts: ClassCounts { motor: 8, mobil: 3, truk: 1 },
+                counts: ClassCounts { motor: 8, mobil: 3, bus: 0, truk: 1 },
                 ..Default::default()
             },
         );
@@ -660,7 +685,7 @@ mod tests {
             "node_01".to_string(),
             NodeStatsDoc {
                 total: 7,
-                counts: ClassCounts { motor: 5, mobil: 2, truk: 0 },
+                counts: ClassCounts { motor: 5, mobil: 2, bus: 0, truk: 0 },
                 ..Default::default()
             },
         );

@@ -413,7 +413,7 @@ async fn get_history_dates(State(state): State<AppState>) -> Json<Value> {
     {
         let map = state.inner.nodes_state.read().await;
         let has_live = map.values().any(|st| {
-            (st.motor + st.mobil + st.truk > 0)
+            (st.motor + st.mobil + st.bus + st.truk > 0)
                 || !st.slot_counts.is_empty()
                 || !st.hourly_counts.is_empty()
         });
@@ -918,7 +918,7 @@ async fn collect_month_docs(state: &AppState, month: &str) -> BTreeMap<String, D
                 nodes: HashMap::new(),
             });
             for (nid, st) in live_map {
-                let total = st.motor + st.mobil + st.truk;
+                let total = st.motor + st.mobil + st.bus + st.truk;
                 entry.nodes.insert(
                     nid,
                     NodeStatsDoc {
@@ -926,6 +926,7 @@ async fn collect_month_docs(state: &AppState, month: &str) -> BTreeMap<String, D
                         counts: ClassCounts {
                             motor: st.motor,
                             mobil: st.mobil,
+                            bus: st.bus,
                             truk: st.truk,
                         },
                         by_direction: st.by_direction,
@@ -976,7 +977,8 @@ async fn resolve_node_export_input(
     let target_date = date.unwrap_or_else(|| today.clone());
     let reg_map = registry_map(state);
 
-    let (motor, mobil, truk, by_direction, hourly_counts, slot_counts, session_starts): (
+    let (motor, mobil, bus, truk, by_direction, hourly_counts, slot_counts, session_starts): (
+        u64,
         u64,
         u64,
         u64,
@@ -990,6 +992,7 @@ async fn resolve_node_export_input(
             (
                 st.motor,
                 st.mobil,
+                st.bus,
                 st.truk,
                 st.by_direction,
                 st.hourly_counts,
@@ -1002,6 +1005,7 @@ async fn resolve_node_export_input(
             (
                 nd.counts.motor,
                 nd.counts.mobil,
+                nd.counts.bus,
                 nd.counts.truk,
                 nd.by_direction.clone(),
                 nd.hourly_counts.clone(),
@@ -1009,7 +1013,7 @@ async fn resolve_node_export_input(
                 nd.session_starts.clone(),
             )
         } else if reg_map.contains_key(node_id) {
-            (0, 0, 0, HashMap::new(), HashMap::new(), HashMap::new(), Vec::new())
+            (0, 0, 0, 0, HashMap::new(), HashMap::new(), HashMap::new(), Vec::new())
         } else {
             return Err(err_resp(StatusCode::NOT_FOUND, "Node not found"));
         }
@@ -1019,6 +1023,7 @@ async fn resolve_node_export_input(
         (
             nd.counts.motor,
             nd.counts.mobil,
+            nd.counts.bus,
             nd.counts.truk,
             nd.by_direction.clone(),
             nd.hourly_counts.clone(),
@@ -1026,7 +1031,7 @@ async fn resolve_node_export_input(
             nd.session_starts.clone(),
         )
     } else if reg_map.contains_key(node_id) {
-        (0, 0, 0, HashMap::new(), HashMap::new(), HashMap::new(), Vec::new())
+        (0, 0, 0, 0, HashMap::new(), HashMap::new(), HashMap::new(), Vec::new())
     } else {
         return Err(err_resp(StatusCode::NOT_FOUND, "Node not found"));
     };
@@ -1058,6 +1063,7 @@ async fn resolve_node_export_input(
         target_date,
         motor,
         mobil,
+        bus,
         truk,
         by_direction,
         hourly_counts,
@@ -1111,6 +1117,7 @@ async fn export_node_csv(
         target_date,
         motor,
         mobil,
+        bus,
         truk,
         slot_counts: slots,
         session_starts: starts,
@@ -1121,11 +1128,12 @@ async fn export_node_csv(
     let mut wtr = csv::WriterBuilder::new()
         .terminator(csv::Terminator::Any(b'\n'))
         .from_writer(Vec::new());
-    wtr.write_record(["Interval Waktu", "Arah", "Motor", "Mobil", "Truk/Bus", "Total"])
+    wtr.write_record(["Interval Waktu", "Arah", "Motor", "Mobil", "Bus", "Truk", "Total"])
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let mut slot_m = 0u64;
     let mut slot_b = 0u64;
+    let mut slot_bus = 0u64;
     let mut slot_t = 0u64;
     let mut slot_tot = 0u64;
 
@@ -1134,8 +1142,9 @@ async fn export_node_csv(
         let bucket = slots.get(&skey).cloned().unwrap_or_default();
         let bm = bucket.motor;
         let bb = bucket.mobil;
+        let bbus = bucket.bus;
         let bt = bucket.truk;
-        let btot = bucket.total.max(bm + bb + bt);
+        let btot = bucket.total.max(bm + bb + bbus + bt);
 
         if !bucket.by_direction.is_empty() {
             let mut ordered_dirs: Vec<String> = zone_order
@@ -1154,18 +1163,21 @@ async fn export_node_csv(
 
             let mut dir_m = 0u64;
             let mut dir_b = 0u64;
+            let mut dir_bus = 0u64;
             let mut dir_t = 0u64;
             for dname in ordered_dirs {
                 let db = &bucket.by_direction[&dname];
                 let dtot = db.total();
                 dir_m += db.motor;
                 dir_b += db.mobil;
+                dir_bus += db.bus;
                 dir_t += db.truk;
                 wtr.write_record([
                     &interval_str,
                     &dname,
                     &db.motor.to_string(),
                     &db.mobil.to_string(),
+                    &db.bus.to_string(),
                     &db.truk.to_string(),
                     &dtot.to_string(),
                 ])
@@ -1173,14 +1185,17 @@ async fn export_node_csv(
             }
             let sm = bm.max(dir_m);
             let sb = bb.max(dir_b);
+            let sbus = bbus.max(dir_bus);
             let st = bt.max(dir_t);
             slot_m += sm;
             slot_b += sb;
+            slot_bus += sbus;
             slot_t += st;
-            slot_tot += btot.max(sm + sb + st);
+            slot_tot += btot.max(sm + sb + sbus + st);
         } else {
             slot_m += bm;
             slot_b += bb;
+            slot_bus += bbus;
             slot_t += bt;
             slot_tot += btot;
             wtr.write_record([
@@ -1188,6 +1203,7 @@ async fn export_node_csv(
                 "Semua",
                 &bm.to_string(),
                 &bb.to_string(),
+                &bbus.to_string(),
                 &bt.to_string(),
                 &btot.to_string(),
             ])
@@ -1197,14 +1213,16 @@ async fn export_node_csv(
 
     let tm = if slots.is_empty() { motor } else { slot_m.max(motor) };
     let tb = if slots.is_empty() { mobil } else { slot_b.max(mobil) };
+    let tbus = if slots.is_empty() { bus } else { slot_bus.max(bus) };
     let tt = if slots.is_empty() { truk } else { slot_t.max(truk) };
-    let grand = slot_tot.max(tm + tb + tt);
+    let grand = slot_tot.max(tm + tb + tbus + tt);
 
     wtr.write_record([
         "TOTAL",
         "Semua",
         &tm.to_string(),
         &tb.to_string(),
+        &tbus.to_string(),
         &tt.to_string(),
         &grand.to_string(),
     ])
@@ -1289,7 +1307,8 @@ async fn export_summary_csv(
         "Status",
         "Motor",
         "Mobil",
-        "Truk/Bus",
+        "Bus",
+        "Truk",
         "Total",
         "SMP",
         "SMP/Jam",
@@ -1301,6 +1320,7 @@ async fn export_summary_csv(
 
     let mut tot_m = 0u64;
     let mut tot_b = 0u64;
+    let mut tot_bus = 0u64;
     let mut tot_t = 0u64;
     let mut tot_smp_h = 0.0f64;
 
@@ -1308,8 +1328,8 @@ async fn export_summary_csv(
         let Some(ns) = snap.get(&nid) else {
             continue;
         };
-        let ntot = ns.motor + ns.mobil + ns.truk;
-        let smp = compute_smp(ns.motor, ns.mobil, ns.truk);
+        let ntot = ns.motor + ns.mobil + ns.bus + ns.truk;
+        let smp = compute_smp(ns.motor, ns.mobil, ns.bus, ns.truk);
         let peak = compute_peak_metrics(&ns.slot_counts, &ns.hourly_counts);
         let phf_str = peak.phf.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".to_string());
         wtr.write_record([
@@ -1317,6 +1337,7 @@ async fn export_summary_csv(
             ns.status.as_str(),
             &ns.motor.to_string(),
             &ns.mobil.to_string(),
+            &ns.bus.to_string(),
             &ns.truk.to_string(),
             &ntot.to_string(),
             &format!("{smp:.1}"),
@@ -1328,17 +1349,19 @@ async fn export_summary_csv(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         tot_m += ns.motor;
         tot_b += ns.mobil;
+        tot_bus += ns.bus;
         tot_t += ns.truk;
         tot_smp_h += ns.smp_per_hour;
     }
 
-    let grand = tot_m + tot_b + tot_t;
-    let grand_smp = compute_smp(tot_m, tot_b, tot_t);
+    let grand = tot_m + tot_b + tot_bus + tot_t;
+    let grand_smp = compute_smp(tot_m, tot_b, tot_bus, tot_t);
     wtr.write_record([
         "TOTAL JARINGAN",
         "Semua",
         &tot_m.to_string(),
         &tot_b.to_string(),
+        &tot_bus.to_string(),
         &tot_t.to_string(),
         &grand.to_string(),
         &format!("{grand_smp:.1}"),
@@ -1427,7 +1450,8 @@ async fn export_monthly_node_csv(
         "Arah",
         "Motor",
         "Mobil",
-        "Truk/Bus",
+        "Bus",
+        "Truk",
         "Total",
         "SMP",
         "Jam Puncak",
@@ -1437,6 +1461,7 @@ async fn export_monthly_node_csv(
 
     let mut tot_m = 0u64;
     let mut tot_b = 0u64;
+    let mut tot_bus = 0u64;
     let mut tot_t = 0u64;
     let mut active_days = 0u64;
 
@@ -1447,6 +1472,7 @@ async fn export_monthly_node_csv(
             wtr.write_record([
                 &date_label,
                 "Semua",
+                "0",
                 "0",
                 "0",
                 "0",
@@ -1469,19 +1495,22 @@ async fn export_monthly_node_csv(
         if !nd.by_direction.is_empty() {
             let mut dir_m = 0u64;
             let mut dir_b = 0u64;
+            let mut dir_bus = 0u64;
             let mut dir_t = 0u64;
             for dname in ordered_node_directions(&nd.by_direction, &zone_order) {
                 let db = &nd.by_direction[&dname];
                 let dtot = db.total();
-                let dsmp = compute_smp(db.motor, db.mobil, db.truk);
+                let dsmp = compute_smp(db.motor, db.mobil, db.bus, db.truk);
                 dir_m += db.motor;
                 dir_b += db.mobil;
+                dir_bus += db.bus;
                 dir_t += db.truk;
                 wtr.write_record([
                     &date_label,
                     &dname,
                     &db.motor.to_string(),
                     &db.mobil.to_string(),
+                    &db.bus.to_string(),
                     &db.truk.to_string(),
                     &dtot.to_string(),
                     &format!("{dsmp:.1}"),
@@ -1492,25 +1521,29 @@ async fn export_monthly_node_csv(
             }
             let dm = nd.counts.motor.max(dir_m);
             let db = nd.counts.mobil.max(dir_b);
+            let dbus = nd.counts.bus.max(dir_bus);
             let dt = nd.counts.truk.max(dir_t);
-            let day_tot = nd.total.max(dm + db + dt);
+            let day_tot = nd.total.max(dm + db + dbus + dt);
             if day_tot > 0 {
                 active_days += 1;
             }
             tot_m += dm;
             tot_b += db;
+            tot_bus += dbus;
             tot_t += dt;
         } else {
             let dm = nd.counts.motor;
             let db = nd.counts.mobil;
+            let dbus = nd.counts.bus;
             let dt = nd.counts.truk;
-            let day_tot = nd.total.max(dm + db + dt);
-            let dsmp = compute_smp(dm, db, dt);
+            let day_tot = nd.total.max(dm + db + dbus + dt);
+            let dsmp = compute_smp(dm, db, dbus, dt);
             wtr.write_record([
                 &date_label,
                 "Semua",
                 &dm.to_string(),
                 &db.to_string(),
+                &dbus.to_string(),
                 &dt.to_string(),
                 &day_tot.to_string(),
                 &format!("{dsmp:.1}"),
@@ -1523,17 +1556,19 @@ async fn export_monthly_node_csv(
             }
             tot_m += dm;
             tot_b += db;
+            tot_bus += dbus;
             tot_t += dt;
         }
     }
 
-    let grand = tot_m + tot_b + tot_t;
-    let grand_smp = compute_smp(tot_m, tot_b, tot_t);
+    let grand = tot_m + tot_b + tot_bus + tot_t;
+    let grand_smp = compute_smp(tot_m, tot_b, tot_bus, tot_t);
     wtr.write_record([
         "TOTAL BULAN",
         "Semua",
         &tot_m.to_string(),
         &tot_b.to_string(),
+        &tot_bus.to_string(),
         &tot_t.to_string(),
         &grand.to_string(),
         &format!("{grand_smp:.1}"),
@@ -1549,6 +1584,7 @@ async fn export_monthly_node_csv(
             format!("{active_days} hari"),
             format!("{:.1}", tot_m as f64 / denom),
             format!("{:.1}", tot_b as f64 / denom),
+            format!("{:.1}", tot_bus as f64 / denom),
             format!("{:.1}", tot_t as f64 / denom),
             format!("{:.1}", grand as f64 / denom),
             format!("{:.1}", grand_smp / denom),
@@ -1559,6 +1595,7 @@ async fn export_monthly_node_csv(
         [
             "RATA-RATA / HARI AKTIF".to_string(),
             "0 hari".to_string(),
+            "0.0".to_string(),
             "0.0".to_string(),
             "0.0".to_string(),
             "0.0".to_string(),
@@ -1614,7 +1651,8 @@ async fn export_monthly_summary_csv(
         "Hari Aktif",
         "Motor",
         "Mobil",
-        "Truk/Bus",
+        "Bus",
+        "Truk",
         "Total",
         "SMP",
         "Rata-rata/Hari",
@@ -1625,6 +1663,7 @@ async fn export_monthly_summary_csv(
 
     let mut net_m = 0u64;
     let mut net_b = 0u64;
+    let mut net_bus = 0u64;
     let mut net_t = 0u64;
     let mut net_active_days = 0u64;
     for d in &month_dates {
@@ -1643,6 +1682,7 @@ async fn export_monthly_summary_csv(
         let mut active_days = 0u64;
         let mut m = 0u64;
         let mut b = 0u64;
+        let mut bus = 0u64;
         let mut t = 0u64;
         let mut peak_day: Option<(String, u64)> = None;
 
@@ -1652,8 +1692,9 @@ async fn export_monthly_summary_csv(
             };
             let dm = nd.counts.motor;
             let db = nd.counts.mobil;
+            let dbus = nd.counts.bus;
             let dt = nd.counts.truk;
-            let dtot = nd.total.max(dm + db + dt);
+            let dtot = nd.total.max(dm + db + dbus + dt);
             if dtot > 0 {
                 active_days += 1;
                 if peak_day.as_ref().is_none_or(|(_, pv)| dtot > *pv) {
@@ -1662,11 +1703,12 @@ async fn export_monthly_summary_csv(
             }
             m += dm;
             b += db;
+            bus += dbus;
             t += dt;
         }
 
-        let ntot = m + b + t;
-        let smp = compute_smp(m, b, t);
+        let ntot = m + b + bus + t;
+        let smp = compute_smp(m, b, bus, t);
         let avg_day = if active_days > 0 {
             ntot as f64 / active_days as f64
         } else {
@@ -1682,6 +1724,7 @@ async fn export_monthly_summary_csv(
             &active_days.to_string(),
             &m.to_string(),
             &b.to_string(),
+            &bus.to_string(),
             &t.to_string(),
             &ntot.to_string(),
             &format!("{smp:.1}"),
@@ -1693,11 +1736,12 @@ async fn export_monthly_summary_csv(
 
         net_m += m;
         net_b += b;
+        net_bus += bus;
         net_t += t;
     }
 
-    let grand = net_m + net_b + net_t;
-    let grand_smp = compute_smp(net_m, net_b, net_t);
+    let grand = net_m + net_b + net_bus + net_t;
+    let grand_smp = compute_smp(net_m, net_b, net_bus, net_t);
     let net_avg = if net_active_days > 0 {
         grand as f64 / net_active_days as f64
     } else {
@@ -1708,6 +1752,7 @@ async fn export_monthly_summary_csv(
         &net_active_days.to_string(),
         &net_m.to_string(),
         &net_b.to_string(),
+        &net_bus.to_string(),
         &net_t.to_string(),
         &grand.to_string(),
         &format!("{grand_smp:.1}"),

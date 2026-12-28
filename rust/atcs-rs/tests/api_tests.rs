@@ -194,7 +194,7 @@ async fn test_traffic_data_and_export_csv() {
     let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
     // 1 header + 96 intervals + 1 TOTAL row = 98 lines
     assert_eq!(lines.len(), 98);
-    assert_eq!(lines[0], "Interval Waktu,Arah,Motor,Mobil,Truk/Bus,Total");
+    assert_eq!(lines[0], "Interval Waktu,Arah,Motor,Mobil,Bus,Truk,Total");
     assert!(lines.last().unwrap().starts_with("TOTAL,Semua,"));
 
     let _ = std::fs::remove_dir_all(&root);
@@ -384,7 +384,7 @@ async fn test_summary_csv_and_snapshot_and_diagnostics() {
     assert_eq!(resp.status(), StatusCode::OK);
     let text = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
-    assert_eq!(lines[0], "Simpang,Status,Motor,Mobil,Truk/Bus,Total,SMP,SMP/Jam,Jam Puncak,Slot Puncak,PHF");
+    assert_eq!(lines[0], "Simpang,Status,Motor,Mobil,Bus,Truk,Total,SMP,SMP/Jam,Jam Puncak,Slot Puncak,PHF");
     assert!(lines[1].contains("88.0"));
     assert!(lines.last().unwrap().starts_with("TOTAL JARINGAN,Semua,"));
 
@@ -479,6 +479,7 @@ async fn test_monthly_csv_node_and_summary() {
         atcs_rs::stats::BucketCounts {
             motor: 10,
             mobil: 5,
+            bus: 0,
             truk: 1,
             total: 16,
             by_direction: Default::default(),
@@ -490,6 +491,7 @@ async fn test_monthly_csv_node_and_summary() {
         atcs_rs::stats::BucketCounts {
             motor: 10,
             mobil: 5,
+            bus: 0,
             truk: 1,
             total: 16,
             by_direction: Default::default(),
@@ -499,7 +501,7 @@ async fn test_monthly_csv_node_and_summary() {
         "node_01".to_string(),
         atcs_rs::stats::NodeStatsDoc {
             total: 16,
-            counts: atcs_rs::stats::ClassCounts { motor: 10, mobil: 5, truk: 1 },
+            counts: atcs_rs::stats::ClassCounts { motor: 10, mobil: 5, bus: 0, truk: 1 },
             by_direction: Default::default(),
             hourly_counts: day1_hourly,
             slot_counts: day1_slots,
@@ -523,7 +525,7 @@ async fn test_monthly_csv_node_and_summary() {
         "node_01".to_string(),
         atcs_rs::stats::NodeStatsDoc {
             total: 24,
-            counts: atcs_rs::stats::ClassCounts { motor: 14, mobil: 8, truk: 2 },
+            counts: atcs_rs::stats::ClassCounts { motor: 14, mobil: 8, bus: 0, truk: 2 },
             ..Default::default()
         },
     );
@@ -589,11 +591,11 @@ async fn test_monthly_csv_node_and_summary() {
     assert!(body_bytes.starts_with("\u{feff}".as_bytes()), "missing UTF-8 BOM");
     let text = String::from_utf8(body_bytes.to_vec()).unwrap();
     let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
-    assert_eq!(lines[0], "Tanggal,Arah,Motor,Mobil,Truk/Bus,Total,SMP,Jam Puncak,PHF");
-    assert!(lines.iter().any(|l| l.starts_with("05-11-2026,Semua,10,5,1,16,8.8,08:00,0.25")));
-    assert!(lines.iter().any(|l| l.starts_with("20-11-2026,Semua,14,8,2,24,14.1,")));
-    assert!(lines.iter().any(|l| *l == "TOTAL BULAN,Semua,24,13,3,40,22.9,-,-"));
-    assert!(lines.iter().any(|l| l.starts_with("RATA-RATA / HARI AKTIF,2 hari,12.0,6.5,1.5,20.0,")));
+    assert_eq!(lines[0], "Tanggal,Arah,Motor,Mobil,Bus,Truk,Total,SMP,Jam Puncak,PHF");
+    assert!(lines.iter().any(|l| l.starts_with("05-11-2026,Semua,10,5,0,1,16,8.8,08:00,0.25")));
+    assert!(lines.iter().any(|l| l.starts_with("20-11-2026,Semua,14,8,0,2,24,14.1,")));
+    assert!(lines.iter().any(|l| *l == "TOTAL BULAN,Semua,24,13,0,3,40,22.9,-,-"));
+    assert!(lines.iter().any(|l| l.starts_with("RATA-RATA / HARI AKTIF,2 hari,12.0,6.5,0.0,1.5,20.0,")));
 
     // Summary monthly CSV
     let sum_resp = app
@@ -616,10 +618,10 @@ async fn test_monthly_csv_node_and_summary() {
     let sum_lines: Vec<&str> = sum_text.trim_start_matches('\u{feff}').lines().collect();
     assert_eq!(
         sum_lines[0],
-        "Simpang,Hari Aktif,Motor,Mobil,Truk/Bus,Total,SMP,Rata-rata/Hari,Tanggal Puncak,Volume Puncak"
+        "Simpang,Hari Aktif,Motor,Mobil,Bus,Truk,Total,SMP,Rata-rata/Hari,Tanggal Puncak,Volume Puncak"
     );
-    assert!(sum_lines.iter().any(|l| *l == "Simpang Omnia,2,24,13,3,40,22.9,20.0,20-11-2026,24"));
-    assert!(sum_lines.last().unwrap().starts_with("TOTAL JARINGAN,2,24,13,3,40,22.9,20.0,-,-"));
+    assert!(sum_lines.iter().any(|l| *l == "Simpang Omnia,2,24,13,0,3,40,22.9,20.0,20-11-2026,24"));
+    assert!(sum_lines.last().unwrap().starts_with("TOTAL JARINGAN,2,24,13,0,3,40,22.9,20.0,-,-"));
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -634,7 +636,7 @@ async fn test_delete_node_purges_state_and_daily_stats_no_resurrection() {
         "node_01".to_string(),
         atcs_rs::stats::NodeStatsDoc {
             total: 10,
-            counts: atcs_rs::stats::ClassCounts { motor: 6, mobil: 3, truk: 1 },
+            counts: atcs_rs::stats::ClassCounts { motor: 6, mobil: 3, bus: 0, truk: 1 },
             ..Default::default()
         },
     );
@@ -642,7 +644,7 @@ async fn test_delete_node_purges_state_and_daily_stats_no_resurrection() {
         "ghost_old".to_string(),
         atcs_rs::stats::NodeStatsDoc {
             total: 99,
-            counts: atcs_rs::stats::ClassCounts { motor: 99, mobil: 0, truk: 0 },
+            counts: atcs_rs::stats::ClassCounts { motor: 99, mobil: 0, bus: 0, truk: 0 },
             ..Default::default()
         },
     );
@@ -851,6 +853,7 @@ async fn test_export_node_xlsx() {
         let mut b = atcs_rs::stats::BucketCounts {
             motor: 120,
             mobil: 45,
+            bus: 0,
             truk: 8,
             total: 173,
             by_direction: std::collections::HashMap::new(),
@@ -860,6 +863,7 @@ async fn test_export_node_xlsx() {
             atcs_rs::stats::ClassCounts {
                 motor: 120,
                 mobil: 45,
+                bus: 0,
                 truk: 8,
             },
         );
@@ -948,6 +952,108 @@ async fn test_export_node_xlsx() {
         .await
         .unwrap();
     assert_eq!(resp_missing.status(), StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_legacy_archive_history_and_csv_export_bus_defaults_zero() {
+    let root = setup_temp_project("legacy_bus_zero");
+    let archive_dir = root.join("logs").join("archive");
+    std::fs::create_dir_all(&archive_dir).unwrap();
+    std::fs::write(
+        archive_dir.join("daily_stats_2026-10-15.json"),
+        r#"{"date":"2026-10-15","nodes":{"node_01":{"total":19,"counts":{"motor":10,"mobil":5,"truk":4}}}}"#,
+    )
+    .unwrap();
+
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    let app = api::router(state);
+
+    let hist_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/history/node_01/2026-10-15")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hist_resp.status(), StatusCode::OK);
+    let hist = read_json(hist_resp).await;
+    assert_eq!(hist["bus"], 0);
+    assert_eq!(hist["truk"], 4);
+
+    let csv_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/export-csv/node_01?date=2026-10-15")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csv_resp.status(), StatusCode::OK);
+    let text = String::from_utf8(csv_resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+        .unwrap();
+    assert!(text.contains("TOTAL,Semua,10,5,0,4,19"), "csv={text}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn test_node_crud_bus_calibration_roundtrip() {
+    let root = setup_temp_project("bus_cal_crud");
+    let state = AppState::new(root.clone(), "logs/daily_stats.json", None);
+    let app = api::router(state);
+
+    let create_payload = serde_json::json!({
+        "nama": "Simpang Bus",
+        "lat": -7.425,
+        "lng": 109.235,
+        "source": "rtsp://user:pw@10.0.0.6/stream",
+        "bus_min_area": 18500.0,
+        "bus_min_height_ratio": 0.085
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/nodes")
+                .header("content-type", "application/json")
+                .body(Body::from(create_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = read_json(resp).await;
+    let new_id = created["node"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["node"]["bus_min_area"], 18500.0);
+    assert_eq!(created["node"]["bus_min_height_ratio"], 0.085);
+
+    let update_payload = serde_json::json!({
+        "bus_min_area": 19500.0,
+        "bus_min_height_ratio": 0.09
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/nodes/{new_id}"))
+                .header("content-type", "application/json")
+                .body(Body::from(update_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let updated = read_json(resp).await;
+    assert_eq!(updated["node"]["bus_min_area"], 19500.0);
+    assert_eq!(updated["node"]["bus_min_height_ratio"], 0.09);
 
     let _ = std::fs::remove_dir_all(&root);
 }

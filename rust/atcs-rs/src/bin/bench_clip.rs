@@ -10,9 +10,10 @@ use clap::Parser;
 
 use atcs_rs::config::{detect_project_root, load_nodes, load_settings, normalize_zones};
 use atcs_rs::detector::{
-    CAR_CLS, MIN_PERSPECTIVE_SPAN_PX, MOTOR_CLS, RtdetrDetector, SceneLightingState, box_ioa,
-    box_iou, build_night_tonemap_lut, extract_polygon_y_bounds, filter_night_glare,
-    perspective_scale_for_y, postprocess_raw_with_car_min, prepare_input_into_with_lut,
+    CAR_CLS, MIN_PERSPECTIVE_SPAN_PX, MOTOR_CLS, RtdetrDetector, SceneLightingState,
+    SizeHeuristicParams, box_ioa, box_iou, build_night_tonemap_lut, extract_polygon_y_bounds,
+    filter_night_glare, perspective_scale_for_y, postprocess_raw_with_calibration,
+    prepare_input_into_with_lut,
 };
 use atcs_rs::renderer::{RenderExtras, render_and_encode_jpeg_with_extras};
 use atcs_rs::streamer::{find_ffmpeg, find_ffprobe};
@@ -115,6 +116,11 @@ fn main() -> Result<()> {
         car_lock_frames: settings.counter.car_lock_frames,
         car_flip_frames: settings.counter.car_flip_frames,
         truck_confirm_frames: settings.counter.truck_confirm_frames,
+        bus_min_area: node.bus_min_area,
+        bus_promote_area: node.bus_min_area.map(|v| v * 1.25),
+        bus_promote_max_aspect: settings.counter.bus_promote_max_aspect,
+        bus_min_height_ratio: node.bus_min_height_ratio,
+        bus_truck_flip_frames: settings.counter.bus_truck_flip_frames,
         cabin_iou: settings.counter.cabin_iou,
         cabin_area_ratio: settings.counter.cabin_area_ratio,
         still_count_frames: settings.counter.still_count_frames,
@@ -205,6 +211,18 @@ fn main() -> Result<()> {
     let sf = node.scale_far;
     let sn = node.scale_near;
     let tmhr = node.truck_min_height_ratio;
+    let size_params = SizeHeuristicParams {
+        truck_min_area: tma.unwrap_or(det_cfg.truck_min_area),
+        car_min_area: cma.unwrap_or(det_cfg.car_min_area),
+        truck_min_height_ratio: tmhr.unwrap_or(det_cfg.truck_min_height_ratio),
+        bus_min_area: node.bus_min_area.or(det_cfg.bus_min_area),
+        bus_min_height_ratio: node.bus_min_height_ratio.or(det_cfg.bus_min_height_ratio),
+        bus_demote_conf: Some(det_cfg.bus_demote_conf),
+        frame_height: Some(h),
+        perspective_scaling: det_cfg.perspective_scaling,
+        scale_far: sf.unwrap_or(det_cfg.scale_far),
+        scale_near: sn.unwrap_or(det_cfg.scale_near),
+    };
     let base_car_min = cma.unwrap_or(det_cfg.car_min_area);
     let (y_far, y_near) = extract_polygon_y_bounds(&zones);
     let y_mid = match (y_far, y_near) {
@@ -226,7 +244,7 @@ fn main() -> Result<()> {
         let mut wtr = BufWriter::new(File::create(csv_path)?);
         writeln!(
             wtr,
-            "frame,tid,raw_cls,eff_cls,conf,y2,w,h,area,demoted_car,reclassified,eff_car_area,eff_truck_area,eff_truck_h"
+            "frame,tid,raw_cls,eff_cls,conf,y2,w,h,area,demoted_car,reclassified,eff_car_area,eff_truck_area,eff_truck_h,aspect,eff_bus_area,eff_bus_h"
         )?;
         Some(wtr)
     } else {
@@ -258,6 +276,7 @@ fn main() -> Result<()> {
             let bw = (d.xyxy[2] - d.xyxy[0]).max(0.0);
             let bh = (d.xyxy[3] - d.xyxy[1]).max(0.0);
             let area = bw * bh;
+            let aspect = bw / bh.max(1e-6);
             let y2 = d.xyxy[3] as f64;
             let scale = if persp_active {
                 perspective_scale_for_y(y2, y_far, y_mid, y_near, eff_sf, eff_sn, true)
@@ -267,7 +286,7 @@ fn main() -> Result<()> {
             let eff_car_area = base_car_min * scale;
             writeln!(
                 wtr,
-                "{frame_idx},{},{},{},{:.4},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2}",
+                "{frame_idx},{},{},{},{:.4},{:.2},{:.2},{:.2},{:.2},{},{},{:.2},{:.2},{:.2},{:.3},{:.2},{:.2}",
                 td.tracker_id,
                 d.raw_class_id,
                 d.class_id,
@@ -280,7 +299,10 @@ fn main() -> Result<()> {
                 d.reclassified as u8,
                 eff_car_area,
                 d.effective_truck_min_area,
-                d.effective_truck_min_height
+                d.effective_truck_min_height,
+                aspect,
+                d.effective_bus_min_area,
+                d.effective_bus_min_height
             )?;
         }
         Ok(())
@@ -331,8 +353,8 @@ fn main() -> Result<()> {
                 let frame_idx = base_frame + bi + 1;
                 let is_n = batch_night[bi];
                 let t_post = Instant::now();
-                let mut dets = postprocess_raw_with_car_min(
-                    &det_cfg, &raw_f32, &shape, w, h, &zones, tma, cma, sf, sn, tmhr,
+                let mut dets = postprocess_raw_with_calibration(
+                    &det_cfg, &raw_f32, &shape, w, h, &zones, &size_params,
                 );
                 if is_n && det_cfg.night_glare_filter && !batch_frames[bi].is_empty() {
                     let (f, d) = filter_night_glare(dets, &batch_frames[bi], w, h, &counter.zones);
@@ -476,18 +498,14 @@ fn main() -> Result<()> {
         prep_buf = prep.nchw_f32;
 
         let t_post = Instant::now();
-        let mut dets = postprocess_raw_with_car_min(
+        let mut dets = postprocess_raw_with_calibration(
             &det_cfg,
             &raw_f32,
             &shape,
             w,
             h,
             &zones,
-            tma,
-            cma,
-            sf,
-            sn,
-            tmhr,
+            &size_params,
         );
         if is_night && det_cfg.night_glare_filter {
             let (filtered, dropped) = filter_night_glare(dets, &frame_buf, w, h, &counter.zones);
@@ -608,6 +626,7 @@ fn main() -> Result<()> {
         "model": det.model_path.display().to_string(),
         "motor": cc.motor,
         "mobil": cc.mobil,
+        "bus": cc.bus,
         "truk": cc.truk,
         "total": counter.total,
         "by_direction": counter.counts_by_direction,

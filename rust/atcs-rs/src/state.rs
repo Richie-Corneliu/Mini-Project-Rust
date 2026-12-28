@@ -36,6 +36,7 @@ pub struct TrafficAlert {
 pub struct NodeLiveState {
     pub motor: u64,
     pub mobil: u64,
+    pub bus: u64,
     pub truk: u64,
     pub by_direction: HashMap<String, ClassCounts>,
     pub occupancy: u32,
@@ -57,6 +58,7 @@ impl Default for NodeLiveState {
         Self {
             motor: 0,
             mobil: 0,
+            bus: 0,
             truk: 0,
             by_direction: HashMap::new(),
             occupancy: 0,
@@ -85,6 +87,7 @@ pub struct PublicNodeState {
     pub stale_seconds: Option<f64>,
     pub motor: u64,
     pub mobil: u64,
+    pub bus: u64,
     pub truk: u64,
     pub by_direction: HashMap<String, ClassCounts>,
     pub zones: Vec<CanonicalZone>,
@@ -153,7 +156,7 @@ pub fn compute_avg_per_hour(
     };
     let active_slots = slot_counts
         .values()
-        .filter(|b| b.total.max(b.motor + b.mobil + b.truk) > 0)
+        .filter(|b| b.total.max(b.motor + b.mobil + b.bus + b.truk) > 0)
         .count() as f64;
     let active_hours = elapsed_hours.max(active_slots * 0.25).max(0.25);
     let avg = if total > 0 {
@@ -174,10 +177,10 @@ pub fn build_public_state(
     let online = st
         .last_seen
         .is_some_and(|ls| now.saturating_duration_since(ls).as_secs_f64() <= STALE_SEC);
-    let total = st.motor + st.mobil + st.truk;
+    let total = st.motor + st.mobil + st.bus + st.truk;
     let (avg_per_hour, avg_basis_label) =
         compute_avg_per_hour(total, &st.slot_counts, st.start_time, false);
-    let smp_total = compute_smp(st.motor, st.mobil, st.truk);
+    let smp_total = compute_smp(st.motor, st.mobil, st.bus, st.truk);
     let active_hours = {
         let now_wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -191,7 +194,7 @@ pub fn build_public_state(
         let active_slots = st
             .slot_counts
             .values()
-            .filter(|b| b.total.max(b.motor + b.mobil + b.truk) > 0)
+            .filter(|b| b.total.max(b.motor + b.mobil + b.bus + b.truk) > 0)
             .count() as f64;
         elapsed_h.max(active_slots * 0.25).max(0.25)
     };
@@ -240,6 +243,7 @@ pub fn build_public_state(
         stale_seconds: effective_stale,
         motor: st.motor,
         mobil: st.mobil,
+        bus: st.bus,
         truk: st.truk,
         by_direction: st.by_direction.clone(),
         zones,
@@ -281,7 +285,7 @@ pub fn build_historical_state(
     let total = raw.total.max(raw.counts.total());
     let (avg_per_hour, avg_basis_label) =
         compute_avg_per_hour(total, &raw.slot_counts, 0.0, true);
-    let smp_total = compute_smp(raw.counts.motor, raw.counts.mobil, raw.counts.truk);
+    let smp_total = compute_smp(raw.counts.motor, raw.counts.mobil, raw.counts.bus, raw.counts.truk);
     let smp_per_hour = ((smp_total / 24.0) * 10.0).round() / 10.0;
     let peak = compute_peak_metrics(&raw.slot_counts, &raw.hourly_counts);
     let zones = reg
@@ -301,6 +305,7 @@ pub fn build_historical_state(
         stale_seconds: None,
         motor: raw.counts.motor,
         mobil: raw.counts.mobil,
+        bus: raw.counts.bus,
         truk: raw.counts.truk,
         by_direction: raw.by_direction.clone(),
         zones,
@@ -638,6 +643,7 @@ impl AppState {
                 NodeLiveState {
                     motor: node_doc.counts.motor,
                     mobil: node_doc.counts.mobil,
+                    bus: node_doc.counts.bus,
                     truk: node_doc.counts.truk,
                     by_direction: node_doc.by_direction,
                     hourly_counts: node_doc.hourly_counts,
