@@ -32,6 +32,7 @@ const COL_TEXT_SUB: &str = "#475569";
 
 const COL_MOTOR: &str = "#16A34A";
 const COL_MOBIL: &str = "#EAB308";
+const COL_BUS: &str = "#2563EB";
 const COL_TRUK: &str = "#DC2626";
 
 const DIR_PALETTE: [&str; 6] = [
@@ -59,6 +60,7 @@ struct HourRow {
     hour: u8,
     motor: u64,
     mobil: u64,
+    bus: u64,
     truk: u64,
     total: u64,
     smp: f64,
@@ -94,6 +96,7 @@ struct Palette {
     col_hdr_left: Format,
     col_hdr_motor: Format,
     col_hdr_mobil: Format,
+    col_hdr_bus: Format,
     col_hdr_truk: Format,
     kpi_label: Format,
     kpi_val_int: Format,
@@ -264,6 +267,11 @@ impl Palette {
                 .set_text_wrap()
                 .set_border_bottom(FormatBorder::Thick)
                 .set_border_bottom_color(Color::RGB(color_hex(COL_MOBIL))),
+            col_hdr_bus: hdr_base(COL_NAVY_MID)
+                .set_font_size(9.5)
+                .set_text_wrap()
+                .set_border_bottom(FormatBorder::Thick)
+                .set_border_bottom_color(Color::RGB(color_hex(COL_BUS))),
             col_hdr_truk: hdr_base(COL_NAVY_MID)
                 .set_font_size(9.5)
                 .set_text_wrap()
@@ -486,6 +494,7 @@ fn reconcile_report(input: &NodeReportInput) -> ReconciledReport {
         let hk = format!("{h:02}");
         let mut s_m = 0u64;
         let mut s_b = 0u64;
+        let mut s_bu = 0u64;
         let mut s_t = 0u64;
         let mut q_totals = [0u64; 4];
         let mut slot_dir_sum: HashMap<String, ClassCounts> = HashMap::new();
@@ -495,22 +504,27 @@ fn reconcile_report(input: &NodeReportInput) -> ReconciledReport {
             if let Some(bucket) = input.slot_counts.get(&sk) {
                 let mut d_m = 0u64;
                 let mut d_b = 0u64;
+                let mut d_bu = 0u64;
                 let mut d_t = 0u64;
                 for (dname, dc) in &bucket.by_direction {
                     d_m += dc.motor;
                     d_b += dc.mobil;
+                    d_bu += dc.bus;
                     d_t += dc.truk;
                     let entry = slot_dir_sum.entry(dname.clone()).or_default();
                     entry.motor += dc.motor;
                     entry.mobil += dc.mobil;
+                    entry.bus += dc.bus;
                     entry.truk += dc.truk;
                 }
                 let sm = bucket.motor.max(d_m);
                 let sb = bucket.mobil.max(d_b);
+                let sbu = bucket.bus.max(d_bu);
                 let st = bucket.truk.max(d_t);
-                let stot = bucket.total.max(sm + sb + st);
+                let stot = bucket.total.max(sm + sb + sbu + st);
                 s_m += sm;
                 s_b += sb;
+                s_bu += sbu;
                 s_t += st;
                 q_totals[qi] = stot;
             }
@@ -519,6 +533,7 @@ fn reconcile_report(input: &NodeReportInput) -> ReconciledReport {
         let hb = input.hourly_counts.get(&hk);
         let motor = s_m.max(hb.map_or(0, |b| b.motor));
         let mobil = s_b.max(hb.map_or(0, |b| b.mobil));
+        let bus = s_bu.max(hb.map_or(0, |b| b.bus));
         let truk = s_t.max(hb.map_or(0, |b| b.truk));
 
         let mut dir_totals = Vec::with_capacity(directions.len());
@@ -543,8 +558,8 @@ fn reconcile_report(input: &NodeReportInput) -> ReconciledReport {
             }
         }
 
-        let total = motor + mobil + truk;
-        let smp = compute_smp(motor, mobil, 0, truk);
+        let total = motor + mobil + bus + truk;
+        let smp = compute_smp(motor, mobil, bus, truk);
 
         if total > 0 {
             reconciled_hourly.insert(
@@ -552,7 +567,7 @@ fn reconcile_report(input: &NodeReportInput) -> ReconciledReport {
                 BucketCounts {
                     motor,
                     mobil,
-                    bus: 0,
+                    bus,
                     truk,
                     total: total.max(hb.map_or(0, |b| b.total)),
                     by_direction: hour_by_dir,
@@ -564,6 +579,7 @@ fn reconcile_report(input: &NodeReportInput) -> ReconciledReport {
             hour: h,
             motor,
             mobil,
+            bus,
             truk,
             total,
             smp,
@@ -574,11 +590,13 @@ fn reconcile_report(input: &NodeReportInput) -> ReconciledReport {
 
     let sum_m: u64 = hours.iter().map(|r| r.motor).sum();
     let sum_b: u64 = hours.iter().map(|r| r.mobil).sum();
+    let sum_bu: u64 = hours.iter().map(|r| r.bus).sum();
     let sum_t: u64 = hours.iter().map(|r| r.truk).sum();
-    let sum_hours_total = sum_m + sum_b + sum_t;
+    let sum_hours_total = sum_m + sum_b + sum_bu + sum_t;
     let sum_hours_smp = (hours.iter().map(|r| r.smp).sum::<f64>() * 10.0).round() / 10.0;
     let grand_motor = sum_m.max(input.motor);
     let grand_mobil = sum_b.max(input.mobil);
+    let grand_bus = sum_bu.max(input.bus);
     let grand_truk = sum_t.max(input.truk);
 
     let peak = compute_peak_metrics(&input.slot_counts, &reconciled_hourly);
@@ -597,7 +615,7 @@ fn reconcile_report(input: &NodeReportInput) -> ReconciledReport {
         for m in [0u8, 15, 30, 45] {
             let sk = format!("{h:02}:{m:02}");
             if let Some(b) = input.slot_counts.get(&sk) {
-                let vol = b.total.max(b.motor + b.mobil + b.truk);
+                let vol = b.total.max(b.motor + b.mobil + b.bus + b.truk);
                 if vol > best_slot_vol {
                     best_slot_vol = vol;
                     best_slot_key = Some(sk);
@@ -612,7 +630,7 @@ fn reconcile_report(input: &NodeReportInput) -> ReconciledReport {
             ClassCounts {
                 motor: grand_motor,
                 mobil: grand_mobil,
-                bus: 0,
+                bus: grand_bus,
                 truk: grand_truk,
             },
         )]
@@ -688,9 +706,9 @@ fn build_summary_sheet(
     ws.set_print_fit_to_pages(1, 0);
 
     let dir_count = report.directions.len() as u16;
-    let q_start: u16 = 6 + dir_count;
+    let q_start: u16 = 7 + dir_count;
     let table_last_col: u16 = q_start + 3;
-    let banner_last_col: u16 = table_last_col.max(10);
+    let banner_last_col: u16 = table_last_col.max(11);
 
     // Column widths
     ws.set_column_width(0, 16.5)?;
@@ -698,14 +716,15 @@ fn build_summary_sheet(
     ws.set_column_width(2, 10.5)?;
     ws.set_column_width(3, 11.0)?;
     ws.set_column_width(4, 11.0)?;
-    ws.set_column_width(5, 16.0)?; // Truk/Bus + right mini-table Arah label
+    ws.set_column_width(5, 14.5)?; // Bus + right mini-table Arah label
+    ws.set_column_width(6, 11.0)?; // Truk
     for (idx, dname) in report.directions.iter().enumerate() {
         let w = (dname.chars().count() as f64 + 3.0).clamp(13.0, 24.0);
-        ws.set_column_width(6 + idx as u16, w)?;
+        ws.set_column_width(7 + idx as u16, w)?;
     }
     for qi in 0..4u16 {
         let col = q_start + qi;
-        let base_w = if col <= 10 { 11.5 } else { 11.0 };
+        let base_w = if col <= 11 { 11.5 } else { 11.0 };
         ws.set_column_width(col, base_w)?;
     }
     if banner_last_col > table_last_col {
@@ -727,7 +746,7 @@ fn build_summary_sheet(
 
     ws.set_row_height(1, 20.0)?;
     let subtitle = format!(
-        "Simpang: {} ({})  |  Tanggal: {}  |  Standar: MKJI 1997 (SMP: Motor 0.25, Mobil 1.0, Truk/Bus 1.3)",
+        "Simpang: {} ({})  |  Tanggal: {}  |  Standar: MKJI 1997 (SMP: Motor 0.25, Mobil 1.0, Bus 1.3, Truk 1.3)",
         input.node_name, input.node_id, date_id
     );
     ws.merge_range(1, 0, 1, banner_last_col, &subtitle, &pal.banner_sub)?;
@@ -809,14 +828,14 @@ fn build_summary_sheet(
     ws.set_row_height(8, 20.0)?;
     write_merged_or_single(ws, 8, 0, 8, 0, "WAKTU", &pal.group_waktu)?;
     ws.merge_range(8, 1, 8, 2, "RINGKASAN JAM", &pal.group_ringkasan)?;
-    ws.merge_range(8, 3, 8, 5, "JENIS KENDARAAN", &pal.group_kelas)?;
+    ws.merge_range(8, 3, 8, 6, "JENIS KENDARAAN", &pal.group_kelas)?;
     if dir_count > 0 {
         write_merged_or_single(
             ws,
             8,
-            6,
+            7,
             8,
-            6 + dir_count - 1,
+            7 + dir_count - 1,
             "RINCIAN ARAH",
             &pal.group_arah,
         )?;
@@ -837,9 +856,10 @@ fn build_summary_sheet(
     ws.write_string_with_format(9, 2, "SMP", &pal.col_hdr)?;
     ws.write_string_with_format(9, 3, "Motor", &pal.col_hdr_motor)?;
     ws.write_string_with_format(9, 4, "Mobil", &pal.col_hdr_mobil)?;
-    ws.write_string_with_format(9, 5, "Truk/Bus", &pal.col_hdr_truk)?;
+    ws.write_string_with_format(9, 5, "Bus", &pal.col_hdr_bus)?;
+    ws.write_string_with_format(9, 6, "Truk", &pal.col_hdr_truk)?;
     for (idx, dname) in report.directions.iter().enumerate() {
-        ws.write_string_with_format(9, 6 + idx as u16, dname, &pal.col_hdr)?;
+        ws.write_string_with_format(9, 7 + idx as u16, dname, &pal.col_hdr)?;
     }
     for (qi, label) in [":00 - :14", ":15 - :29", ":30 - :44", ":45 - :59"]
         .iter()
@@ -893,21 +913,22 @@ fn build_summary_sheet(
         ws.write_formula_with_format(
             r,
             1,
-            Formula::new(format!("=SUM(D{xl}:F{xl})")).set_result(hr.total.to_string()),
+            Formula::new(format!("=SUM(D{xl}:G{xl})")).set_result(hr.total.to_string()),
             f_tot,
         )?;
         ws.write_formula_with_format(
             r,
             2,
-            Formula::new(format!("=ROUND(D{xl}*0.25+E{xl}*1+F{xl}*1.3,1)"))
+            Formula::new(format!("=ROUND(D{xl}*0.25+E{xl}*1+F{xl}*1.3+G{xl}*1.3,1)"))
                 .set_result(format!("{:.1}", hr.smp)),
             f_smp,
         )?;
         ws.write_number_with_format(r, 3, hr.motor as f64, f_int)?;
         ws.write_number_with_format(r, 4, hr.mobil as f64, f_int)?;
-        ws.write_number_with_format(r, 5, hr.truk as f64, f_int)?;
+        ws.write_number_with_format(r, 5, hr.bus as f64, f_int)?;
+        ws.write_number_with_format(r, 6, hr.truk as f64, f_int)?;
         for (di, dv) in hr.dir_totals.iter().enumerate() {
-            ws.write_number_with_format(r, 6 + di as u16, *dv as f64, f_int)?;
+            ws.write_number_with_format(r, 7 + di as u16, *dv as f64, f_int)?;
         }
         for (qi, qv) in hr.q_totals.iter().enumerate() {
             ws.write_number_with_format(r, q_start + qi as u16, *qv as f64, f_int)?;
@@ -920,8 +941,9 @@ fn build_summary_sheet(
     ws.write_string_with_format(tot_row, 0, "TOTAL 24 JAM", &pal.total_label)?;
     let sum_hours_m: u64 = report.hours.iter().map(|h| h.motor).sum();
     let sum_hours_b: u64 = report.hours.iter().map(|h| h.mobil).sum();
+    let sum_hours_bu: u64 = report.hours.iter().map(|h| h.bus).sum();
     let sum_hours_t: u64 = report.hours.iter().map(|h| h.truk).sum();
-    let sum_hours_tot = sum_hours_m + sum_hours_b + sum_hours_t;
+    let sum_hours_tot = sum_hours_m + sum_hours_b + sum_hours_bu + sum_hours_t;
     let sum_hours_smp: f64 = (report.hours.iter().map(|h| h.smp).sum::<f64>() * 10.0).round() / 10.0;
 
     ws.write_formula_with_format(
@@ -951,11 +973,17 @@ fn build_summary_sheet(
     ws.write_formula_with_format(
         tot_row,
         5,
-        Formula::new("=SUM(F11:F34)").set_result(sum_hours_t.to_string()),
+        Formula::new("=SUM(F11:F34)").set_result(sum_hours_bu.to_string()),
+        &pal.total_int,
+    )?;
+    ws.write_formula_with_format(
+        tot_row,
+        6,
+        Formula::new("=SUM(G11:G34)").set_result(sum_hours_t.to_string()),
         &pal.total_int,
     )?;
     for di in 0..report.directions.len() {
-        let col = 6 + di as u16;
+        let col = 7 + di as u16;
         let let_c = col_letter(col);
         let dsum: u64 = report.hours.iter().map(|h| h.dir_totals[di]).sum();
         ws.write_formula_with_format(
@@ -979,7 +1007,7 @@ fn build_summary_sheet(
 
     ws.set_row_height(35, 12.0)?;
 
-    // Mini-Table Left (Cols 0..=3): Komposisi Jenis Kendaraan (Rows 36..=41)
+    // Mini-Table Left (Cols 0..=3): Komposisi Jenis Kendaraan (Rows 36..=42)
     ws.set_row_height(36, 21.0)?;
     ws.merge_range(36, 0, 36, 3, "KOMPOSISI JENIS KENDARAAN", &pal.section_title)?;
 
@@ -992,7 +1020,8 @@ fn build_summary_sheet(
     let class_rows = [
         ("Motor", "=D35", sum_hours_m, 0.25f64),
         ("Mobil", "=E35", sum_hours_b, 1.0f64),
-        ("Truk/Bus", "=F35", sum_hours_t, 1.3f64),
+        ("Bus", "=F35", sum_hours_bu, 1.3f64),
+        ("Truk", "=G35", sum_hours_t, 1.3f64),
     ];
     for (i, (label, ref_f, cnt, weight)) in class_rows.iter().enumerate() {
         let r = 38 + i as u32;
@@ -1040,41 +1069,39 @@ fn build_summary_sheet(
         )?;
     }
 
-    // Class summary total row (Row 41)
-    ws.set_row_height(41, 21.0)?;
-    ws.write_string_with_format(41, 0, "TOTAL", &pal.total_label)?;
+    // Class summary total row (Row 42)
+    ws.set_row_height(42, 21.0)?;
+    ws.write_string_with_format(42, 0, "TOTAL", &pal.total_label)?;
     ws.write_formula_with_format(
-        41,
+        42,
         1,
-        Formula::new("=SUM(B39:B41)").set_result(sum_hours_tot.to_string()),
+        Formula::new("=SUM(B39:B42)").set_result(sum_hours_tot.to_string()),
         &pal.total_int,
     )?;
     let total_prop = if sum_hours_tot > 0 { "1.0" } else { "0.0" };
     ws.write_formula_with_format(
-        41,
+        42,
         2,
-        Formula::new("=SUM(C39:C41)").set_result(total_prop),
+        Formula::new("=SUM(C39:C42)").set_result(total_prop),
         &pal.total_pct,
     )?;
-    let class_smp_tot =
-        ((sum_hours_m as f64 * 0.25 + sum_hours_b as f64 * 1.0 + sum_hours_t as f64 * 1.3) * 10.0)
-            .round()
-            / 10.0;
+    let class_smp_tot = compute_smp(sum_hours_m, sum_hours_b, sum_hours_bu, sum_hours_t);
     ws.write_formula_with_format(
-        41,
+        42,
         3,
-        Formula::new("=ROUND(SUM(D39:D41),1)").set_result(format!("{class_smp_tot:.1}")),
+        Formula::new("=ROUND(SUM(D39:D42),1)").set_result(format!("{class_smp_tot:.1}")),
         &pal.total_smp,
     )?;
 
-    // Mini-Table Right (Cols 5..=10, F..K): Perbandingan Antar Arah
-    ws.merge_range(36, 5, 36, 10, "PERBANDINGAN ANTAR ARAH", &pal.section_title)?;
+    // Mini-Table Right (Cols 5..=11, F..L): Perbandingan Antar Arah
+    ws.merge_range(36, 5, 36, 11, "PERBANDINGAN ANTAR ARAH", &pal.section_title)?;
     ws.write_string_with_format(37, 5, "Arah / Zona", &pal.col_hdr_left)?;
     ws.write_string_with_format(37, 6, "Motor", &pal.col_hdr_motor)?;
     ws.write_string_with_format(37, 7, "Mobil", &pal.col_hdr_mobil)?;
-    ws.write_string_with_format(37, 8, "Truk/Bus", &pal.col_hdr_truk)?;
-    ws.write_string_with_format(37, 9, "Total", &pal.col_hdr)?;
-    ws.write_string_with_format(37, 10, "Proporsi", &pal.col_hdr)?;
+    ws.write_string_with_format(37, 8, "Bus", &pal.col_hdr_bus)?;
+    ws.write_string_with_format(37, 9, "Truk", &pal.col_hdr_truk)?;
+    ws.write_string_with_format(37, 10, "Total", &pal.col_hdr)?;
+    ws.write_string_with_format(37, 11, "Proporsi", &pal.col_hdr)?;
 
     let dir_first_row: u32 = 38;
     let dir_last_row: u32 = dir_first_row + report.dir_summary.len() as u32 - 1;
@@ -1085,13 +1112,15 @@ fn build_summary_sheet(
 
     let mut dir_grand_m = 0u64;
     let mut dir_grand_b = 0u64;
+    let mut dir_grand_bu = 0u64;
     let mut dir_grand_t = 0u64;
     for (_, dc) in &report.dir_summary {
         dir_grand_m += dc.motor;
         dir_grand_b += dc.mobil;
+        dir_grand_bu += dc.bus;
         dir_grand_t += dc.truk;
     }
-    let dir_grand_tot = dir_grand_m + dir_grand_b + dir_grand_t;
+    let dir_grand_tot = dir_grand_m + dir_grand_b + dir_grand_bu + dir_grand_t;
 
     for (i, (dname, dc)) in report.dir_summary.iter().enumerate() {
         let r = dir_first_row + i as u32;
@@ -1121,17 +1150,18 @@ fn build_summary_sheet(
         ws.write_string_with_format(r, 5, dname, f_lbl)?;
         ws.write_number_with_format(r, 6, dc.motor as f64, f_int)?;
         ws.write_number_with_format(r, 7, dc.mobil as f64, f_int)?;
-        ws.write_number_with_format(r, 8, dc.truk as f64, f_int)?;
+        ws.write_number_with_format(r, 8, dc.bus as f64, f_int)?;
+        ws.write_number_with_format(r, 9, dc.truk as f64, f_int)?;
         ws.write_formula_with_format(
             r,
-            9,
-            Formula::new(format!("=SUM(G{xl}:I{xl})")).set_result(dtot.to_string()),
+            10,
+            Formula::new(format!("=SUM(G{xl}:J{xl})")).set_result(dtot.to_string()),
             f_bold,
         )?;
         ws.write_formula_with_format(
             r,
-            10,
-            Formula::new(format!("=IF($J${dir_tot_xl}>0,J{xl}/$J${dir_tot_xl},0)"))
+            11,
+            Formula::new(format!("=IF($K${dir_tot_xl}>0,K{xl}/$K${dir_tot_xl},0)"))
                 .set_result(format!("{dprop:.6}")),
             f_pct,
         )?;
@@ -1157,26 +1187,33 @@ fn build_summary_sheet(
         dir_tot_row,
         8,
         Formula::new(format!("=SUM(I{dir_first_xl}:I{dir_last_xl})"))
-            .set_result(dir_grand_t.to_string()),
+            .set_result(dir_grand_bu.to_string()),
         &pal.total_int,
     )?;
     ws.write_formula_with_format(
         dir_tot_row,
         9,
         Formula::new(format!("=SUM(J{dir_first_xl}:J{dir_last_xl})"))
+            .set_result(dir_grand_t.to_string()),
+        &pal.total_int,
+    )?;
+    ws.write_formula_with_format(
+        dir_tot_row,
+        10,
+        Formula::new(format!("=SUM(K{dir_first_xl}:K{dir_last_xl})"))
             .set_result(dir_grand_tot.to_string()),
         &pal.total_int,
     )?;
     let dir_tot_prop = if dir_grand_tot > 0 { "1.0" } else { "0.0" };
     ws.write_formula_with_format(
         dir_tot_row,
-        10,
-        Formula::new(format!("=SUM(K{dir_first_xl}:K{dir_last_xl})")).set_result(dir_tot_prop),
+        11,
+        Formula::new(format!("=SUM(L{dir_first_xl}:L{dir_last_xl})")).set_result(dir_tot_prop),
         &pal.total_pct,
     )?;
 
     // 3 Native Excel Charts below mini-tables
-    let chart1_row: u32 = 41u32.max(dir_tot_row) + 2;
+    let chart1_row: u32 = 42u32.max(dir_tot_row) + 2;
 
     // Chart 1: Stacked Column - Tren Volume Per Jam (24 Jam)
     let mut c1 = Chart::new(ChartType::ColumnStacked);
@@ -1185,7 +1222,12 @@ fn build_summary_sheet(
     c1.legend().set_position(ChartLegendPosition::Top);
     c1.x_axis().set_name("Jam (WIB)");
     c1.y_axis().set_name("Jumlah Kendaraan");
-    for (col_idx, hex) in [(3u16, COL_MOTOR), (4u16, COL_MOBIL), (5u16, COL_TRUK)] {
+    for (col_idx, hex) in [
+        (3u16, COL_MOTOR),
+        (4u16, COL_MOBIL),
+        (5u16, COL_BUS),
+        (6u16, COL_TRUK),
+    ] {
         c1.add_series()
             .set_name((SHEET_SUMMARY, 9, col_idx))
             .set_categories((SHEET_SUMMARY, 10, 0, 33, 0))
@@ -1216,6 +1258,11 @@ fn build_summary_sheet(
         ),
         ChartPoint::new().set_format(
             ChartFormat::new().set_solid_fill(
+                ChartSolidFill::new().set_color(Color::RGB(color_hex(COL_BUS))),
+            ),
+        ),
+        ChartPoint::new().set_format(
+            ChartFormat::new().set_solid_fill(
                 ChartSolidFill::new().set_color(Color::RGB(color_hex(COL_TRUK))),
             ),
         ),
@@ -1224,8 +1271,8 @@ fn build_summary_sheet(
     c2_dl.show_percentage();
     c2.add_series()
         .set_name("Komposisi")
-        .set_categories((SHEET_SUMMARY, 38, 0, 40, 0))
-        .set_values((SHEET_SUMMARY, 38, 1, 40, 1))
+        .set_categories((SHEET_SUMMARY, 38, 0, 41, 0))
+        .set_values((SHEET_SUMMARY, 38, 1, 41, 1))
         .set_points(&c2_points)
         .set_data_label(&c2_dl);
     ws.insert_chart(chart2_row, 0, &c2)?;
@@ -1250,7 +1297,7 @@ fn build_summary_sheet(
     c3.add_series()
         .set_name("Total Arah")
         .set_categories((SHEET_SUMMARY, dir_first_row, 5, dir_last_row, 5))
-        .set_values((SHEET_SUMMARY, dir_first_row, 9, dir_last_row, 9))
+        .set_values((SHEET_SUMMARY, dir_first_row, 10, dir_last_row, 10))
         .set_points(&c3_points)
         .set_data_label(&c3_dl);
     ws.insert_chart(chart2_row, 5, &c3)?;
@@ -1270,7 +1317,7 @@ fn build_detail_sheet(
     ws.set_print_fit_to_pages(1, 0);
     ws.set_freeze_panes(3, 0)?;
 
-    let widths = [20.0, 26.0, 22.0, 12.0, 12.0, 12.0, 12.0, 12.0];
+    let widths = [20.0, 26.0, 22.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0];
     for (col, w) in widths.iter().enumerate() {
         ws.set_column_width(col as u16, *w)?;
     }
@@ -1280,7 +1327,7 @@ fn build_detail_sheet(
         "DETAIL VOLUME PER 15 MENIT & ARAH — {} ({})",
         input.node_name, date_id
     );
-    ws.merge_range(0, 0, 0, 7, &title, &pal.banner_title)?;
+    ws.merge_range(0, 0, 0, 8, &title, &pal.banner_title)?;
     ws.set_row_height(1, 6.0)?;
 
     ws.set_row_height(2, 22.0)?;
@@ -1290,7 +1337,8 @@ fn build_detail_sheet(
         "Arah",
         "Motor",
         "Mobil",
-        "Truk/Bus",
+        "Bus",
+        "Truk",
         "Total",
         "SMP",
     ];
@@ -1299,7 +1347,8 @@ fn build_detail_sheet(
             0..=2 => &pal.col_hdr_left,
             3 => &pal.col_hdr_motor,
             4 => &pal.col_hdr_mobil,
-            5 => &pal.col_hdr_truk,
+            5 => &pal.col_hdr_bus,
+            6 => &pal.col_hdr_truk,
             _ => &pal.col_hdr,
         };
         ws.write_string_with_format(2, c as u16, *h, fmt)?;
@@ -1308,6 +1357,7 @@ fn build_detail_sheet(
     let mut r: u32 = 3;
     let mut tot_m = 0u64;
     let mut tot_b = 0u64;
+    let mut tot_bu = 0u64;
     let mut tot_t = 0u64;
 
     for h in 0..24u8 {
@@ -1315,6 +1365,7 @@ fn build_detail_sheet(
         let hour_first_xl = r + 1;
         let mut hour_m = 0u64;
         let mut hour_b = 0u64;
+        let mut hour_bu = 0u64;
         let mut hour_t = 0u64;
 
         for m in [0u8, 15, 30, 45] {
@@ -1330,6 +1381,7 @@ fn build_detail_sheet(
                     let dsmp = compute_smp(dc.motor, dc.mobil, dc.bus, dc.truk);
                     hour_m += dc.motor;
                     hour_b += dc.mobil;
+                    hour_bu += dc.bus;
                     hour_t += dc.truk;
                     write_detail_row(
                         ws,
@@ -1339,6 +1391,7 @@ fn build_detail_sheet(
                         &dname,
                         dc.motor,
                         dc.mobil,
+                        dc.bus,
                         dc.truk,
                         dtot,
                         dsmp,
@@ -1350,11 +1403,13 @@ fn build_detail_sheet(
             } else {
                 let bm = bucket.motor;
                 let bb = bucket.mobil;
+                let bbu = bucket.bus;
                 let bt = bucket.truk;
-                let btot = bucket.total.max(bm + bb + bt);
-                let bsmp = compute_smp(bm, bb, 0, bt);
+                let btot = bucket.total.max(bm + bb + bbu + bt);
+                let bsmp = compute_smp(bm, bb, bbu, bt);
                 hour_m += bm;
                 hour_b += bb;
+                hour_bu += bbu;
                 hour_t += bt;
                 write_detail_row(
                     ws,
@@ -1364,6 +1419,7 @@ fn build_detail_sheet(
                     "Semua",
                     bm,
                     bb,
+                    bbu,
                     bt,
                     btot,
                     bsmp,
@@ -1375,10 +1431,11 @@ fn build_detail_sheet(
         }
 
         let hour_last_xl = r; // previous row r-1 is 1-based r
-        let hour_tot = hour_m + hour_b + hour_t;
-        let hour_smp = compute_smp(hour_m, hour_b, 0, hour_t);
+        let hour_tot = hour_m + hour_b + hour_bu + hour_t;
+        let hour_smp = compute_smp(hour_m, hour_b, hour_bu, hour_t);
         tot_m += hour_m;
         tot_b += hour_b;
+        tot_bu += hour_bu;
         tot_t += hour_t;
 
         ws.set_row_height(r, 20.0)?;
@@ -1408,20 +1465,27 @@ fn build_detail_sheet(
             r,
             5,
             Formula::new(format!("=SUM(F{hour_first_xl}:F{hour_last_xl})"))
-                .set_result(hour_t.to_string()),
+                .set_result(hour_bu.to_string()),
             &pal.subtotal_int,
         )?;
         ws.write_formula_with_format(
             r,
             6,
             Formula::new(format!("=SUM(G{hour_first_xl}:G{hour_last_xl})"))
-                .set_result(hour_tot.to_string()),
+                .set_result(hour_t.to_string()),
             &pal.subtotal_int,
         )?;
         ws.write_formula_with_format(
             r,
             7,
-            Formula::new(format!("=ROUND(SUM(H{hour_first_xl}:H{hour_last_xl}),1)"))
+            Formula::new(format!("=SUM(H{hour_first_xl}:H{hour_last_xl})"))
+                .set_result(hour_tot.to_string()),
+            &pal.subtotal_int,
+        )?;
+        ws.write_formula_with_format(
+            r,
+            8,
+            Formula::new(format!("=ROUND(SUM(I{hour_first_xl}:I{hour_last_xl}),1)"))
                 .set_result(format!("{hour_smp:.1}")),
             &pal.subtotal_smp,
         )?;
@@ -1429,8 +1493,8 @@ fn build_detail_sheet(
     }
 
     let last_xl = r; // previous row r-1 is 1-based r
-    let grand_tot = tot_m + tot_b + tot_t;
-    let grand_smp = compute_smp(tot_m, tot_b, 0, tot_t);
+    let grand_tot = tot_m + tot_b + tot_bu + tot_t;
+    let grand_smp = compute_smp(tot_m, tot_b, tot_bu, tot_t);
     ws.set_row_height(r, 22.0)?;
     ws.write_string_with_format(r, 0, "GRAND TOTAL (24 JAM)", &pal.total_label)?;
     ws.write_string_with_format(r, 1, "", &pal.total_label)?;
@@ -1453,21 +1517,28 @@ fn build_detail_sheet(
         r,
         5,
         Formula::new(format!("=SUMIF(C4:C{last_xl},\"Subtotal\",F4:F{last_xl})"))
-            .set_result(tot_t.to_string()),
+            .set_result(tot_bu.to_string()),
         &pal.total_int,
     )?;
     ws.write_formula_with_format(
         r,
         6,
         Formula::new(format!("=SUMIF(C4:C{last_xl},\"Subtotal\",G4:G{last_xl})"))
-            .set_result(grand_tot.to_string()),
+            .set_result(tot_t.to_string()),
         &pal.total_int,
     )?;
     ws.write_formula_with_format(
         r,
         7,
+        Formula::new(format!("=SUMIF(C4:C{last_xl},\"Subtotal\",H4:H{last_xl})"))
+            .set_result(grand_tot.to_string()),
+        &pal.total_int,
+    )?;
+    ws.write_formula_with_format(
+        r,
+        8,
         Formula::new(format!(
-            "=ROUND(SUMIF(C4:C{last_xl},\"Subtotal\",H4:H{last_xl}),1)"
+            "=ROUND(SUMIF(C4:C{last_xl},\"Subtotal\",I4:I{last_xl}),1)"
         ))
         .set_result(format!("{grand_smp:.1}")),
         &pal.total_smp,
@@ -1485,6 +1556,7 @@ fn write_detail_row(
     arah: &str,
     motor: u64,
     mobil: u64,
+    bus: u64,
     truk: u64,
     tot: u64,
     smp: f64,
@@ -1534,17 +1606,18 @@ fn write_detail_row(
     ws.write_string_with_format(r, 2, arah, f_lbl)?;
     ws.write_number_with_format(r, 3, motor as f64, f_int)?;
     ws.write_number_with_format(r, 4, mobil as f64, f_int)?;
-    ws.write_number_with_format(r, 5, truk as f64, f_int)?;
+    ws.write_number_with_format(r, 5, bus as f64, f_int)?;
+    ws.write_number_with_format(r, 6, truk as f64, f_int)?;
     ws.write_formula_with_format(
         r,
-        6,
-        Formula::new(format!("=SUM(D{xl}:F{xl})")).set_result(tot.to_string()),
+        7,
+        Formula::new(format!("=SUM(D{xl}:G{xl})")).set_result(tot.to_string()),
         f_bold,
     )?;
     ws.write_formula_with_format(
         r,
-        7,
-        Formula::new(format!("=ROUND(D{xl}*0.25+E{xl}*1+F{xl}*1.3,1)"))
+        8,
+        Formula::new(format!("=ROUND(D{xl}*0.25+E{xl}*1+F{xl}*1.3+G{xl}*1.3,1)"))
             .set_result(format!("{smp:.1}")),
         f_smp,
     )?;
@@ -1561,7 +1634,7 @@ fn build_raw_sheet(
     ws.set_screen_gridlines(true);
     ws.set_freeze_panes(1, 0)?;
 
-    let widths = [16.0, 24.0, 15.0, 26.0, 22.0, 11.0, 11.0, 11.0, 11.0, 11.0];
+    let widths = [16.0, 24.0, 15.0, 26.0, 22.0, 11.0, 11.0, 11.0, 11.0, 11.0, 11.0];
     for (c, w) in widths.iter().enumerate() {
         ws.set_column_width(c as u16, *w)?;
     }
@@ -1575,7 +1648,8 @@ fn build_raw_sheet(
         "Arah",
         "Motor",
         "Mobil",
-        "Truk/Bus",
+        "Bus",
+        "Truk",
         "Total",
         "SMP",
     ];
@@ -1606,6 +1680,7 @@ fn build_raw_sheet(
                         &dname,
                         dc.motor,
                         dc.mobil,
+                        dc.bus,
                         dc.truk,
                         dtot,
                         dsmp,
@@ -1616,9 +1691,10 @@ fn build_raw_sheet(
             } else {
                 let bm = bucket.motor;
                 let bb = bucket.mobil;
+                let bbu = bucket.bus;
                 let bt = bucket.truk;
-                let btot = bucket.total.max(bm + bb + bt);
-                let bsmp = compute_smp(bm, bb, 0, bt);
+                let btot = bucket.total.max(bm + bb + bbu + bt);
+                let bsmp = compute_smp(bm, bb, bbu, bt);
                 write_raw_row(
                     ws,
                     r,
@@ -1629,6 +1705,7 @@ fn build_raw_sheet(
                     "Semua",
                     bm,
                     bb,
+                    bbu,
                     bt,
                     btot,
                     bsmp,
@@ -1640,7 +1717,7 @@ fn build_raw_sheet(
     }
 
     let last_row = r.saturating_sub(1).max(1);
-    ws.autofilter(0, 0, last_row, 9)?;
+    ws.autofilter(0, 0, last_row, 10)?;
     Ok(())
 }
 
@@ -1655,6 +1732,7 @@ fn write_raw_row(
     arah: &str,
     motor: u64,
     mobil: u64,
+    bus: u64,
     truk: u64,
     tot: u64,
     smp: f64,
@@ -1668,17 +1746,18 @@ fn write_raw_row(
     ws.write_string_with_format(r, 4, arah, &pal.raw_text)?;
     ws.write_number_with_format(r, 5, motor as f64, &pal.raw_int)?;
     ws.write_number_with_format(r, 6, mobil as f64, &pal.raw_int)?;
-    ws.write_number_with_format(r, 7, truk as f64, &pal.raw_int)?;
+    ws.write_number_with_format(r, 7, bus as f64, &pal.raw_int)?;
+    ws.write_number_with_format(r, 8, truk as f64, &pal.raw_int)?;
     ws.write_formula_with_format(
         r,
-        8,
-        Formula::new(format!("=SUM(F{xl}:H{xl})")).set_result(tot.to_string()),
+        9,
+        Formula::new(format!("=SUM(F{xl}:I{xl})")).set_result(tot.to_string()),
         &pal.raw_int,
     )?;
     ws.write_formula_with_format(
         r,
-        9,
-        Formula::new(format!("=ROUND(F{xl}*0.25+G{xl}*1+H{xl}*1.3,1)"))
+        10,
+        Formula::new(format!("=ROUND(F{xl}*0.25+G{xl}*1+H{xl}*1.3+I{xl}*1.3,1)"))
             .set_result(format!("{smp:.1}")),
         &pal.raw_smp,
     )?;
@@ -1728,7 +1807,7 @@ mod tests {
             ClassCounts {
                 motor: 1876,
                 mobil: 225,
-                bus: 0,
+                bus: 9,
                 truk: 30,
             },
         );
@@ -1737,7 +1816,7 @@ mod tests {
             ClassCounts {
                 motor: 1127,
                 mobil: 228,
-                bus: 0,
+                bus: 6,
                 truk: 25,
             },
         );
@@ -1749,7 +1828,7 @@ mod tests {
             ClassCounts {
                 motor: 477,
                 mobil: 39,
-                bus: 0,
+                bus: 2,
                 truk: 6,
             },
         );
@@ -1758,7 +1837,7 @@ mod tests {
             ClassCounts {
                 motor: 312,
                 mobil: 45,
-                bus: 0,
+                bus: 1,
                 truk: 3,
             },
         );
@@ -1767,9 +1846,9 @@ mod tests {
             BucketCounts {
                 motor: 789,
                 mobil: 84,
-                bus: 0,
+                bus: 3,
                 truk: 9,
-                total: 882,
+                total: 885,
                 by_direction: s0745_dirs,
             },
         );
@@ -1780,7 +1859,7 @@ mod tests {
             ClassCounts {
                 motor: 883,
                 mobil: 110,
-                bus: 0,
+                bus: 4,
                 truk: 14,
             },
         );
@@ -1789,7 +1868,7 @@ mod tests {
             ClassCounts {
                 motor: 479,
                 mobil: 109,
-                bus: 0,
+                bus: 3,
                 truk: 14,
             },
         );
@@ -1798,9 +1877,9 @@ mod tests {
             BucketCounts {
                 motor: 1362,
                 mobil: 219,
-                bus: 0,
+                bus: 7,
                 truk: 28,
-                total: 1609,
+                total: 1616,
                 by_direction: s0800_dirs,
             },
         );
@@ -1811,7 +1890,7 @@ mod tests {
             ClassCounts {
                 motor: 516,
                 mobil: 76,
-                bus: 0,
+                bus: 3,
                 truk: 10,
             },
         );
@@ -1820,7 +1899,7 @@ mod tests {
             ClassCounts {
                 motor: 336,
                 mobil: 74,
-                bus: 0,
+                bus: 2,
                 truk: 8,
             },
         );
@@ -1829,9 +1908,9 @@ mod tests {
             BucketCounts {
                 motor: 852,
                 mobil: 150,
-                bus: 0,
+                bus: 5,
                 truk: 18,
-                total: 1020,
+                total: 1025,
                 by_direction: s0815_dirs,
             },
         );
@@ -1842,7 +1921,7 @@ mod tests {
             target_date: "2026-12-17".to_string(),
             motor: 3003,
             mobil: 453,
-            bus: 0,
+            bus: 15,
             truk: 55,
             by_direction: by_dir,
             hourly_counts: HashMap::new(),
@@ -1880,7 +1959,7 @@ mod tests {
             ClassCounts {
                 motor: 120,
                 mobil: 40,
-                bus: 0,
+                bus: 3,
                 truk: 5,
             },
         );
@@ -1890,7 +1969,7 @@ mod tests {
             target_date: "2026-12-17".to_string(),
             motor: 120,
             mobil: 40,
-            bus: 0,
+            bus: 3,
             truk: 5,
             by_direction: by_dir,
             hourly_counts: HashMap::new(),

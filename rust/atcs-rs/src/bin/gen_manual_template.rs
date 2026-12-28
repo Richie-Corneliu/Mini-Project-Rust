@@ -34,6 +34,7 @@ const COL_META_BORDER: &str = "#3B82F6";
 
 const COL_MOTOR: &str = "#16A34A";
 const COL_MOBIL: &str = "#EAB308";
+const COL_BUS: &str = "#2563EB";
 const COL_TRUK: &str = "#DC2626";
 
 const DIR_HDR_BG: [&str; 4] = ["#0369A1", "#0F766E", "#6D28D9", "#B45309"];
@@ -97,6 +98,7 @@ struct Styles {
     col_hdr_left: Format,
     col_hdr_motor: Format,
     col_hdr_mobil: Format,
+    col_hdr_bus: Format,
     col_hdr_truk: Format,
     kpi_label: Format,
     kpi_val_int: Format,
@@ -326,6 +328,10 @@ impl Styles {
                 .set_text_wrap()
                 .set_border_bottom(FormatBorder::Thick)
                 .set_border_bottom_color(rgb(COL_MOBIL)),
+            col_hdr_bus: hdr_base(COL_NAVY_MID)
+                .set_text_wrap()
+                .set_border_bottom(FormatBorder::Thick)
+                .set_border_bottom_color(rgb(COL_BUS)),
             col_hdr_truk: hdr_base(COL_NAVY_MID)
                 .set_text_wrap()
                 .set_border_bottom(FormatBorder::Thick)
@@ -424,7 +430,8 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
     ws.set_print_fit_to_pages(1, 0);
 
     let widths = [
-        16.0, 12.0, 10.5, 10.5, 10.5, 15.5, 13.5, 13.5, 13.5, 13.5, 10.5, 10.5, 10.5, 10.5, 9.0,
+        16.0, 12.0, 10.5, 10.5, 10.5, 14.5, 10.5, 13.5, 13.5, 13.5, 13.5, 10.5, 10.5, 10.5, 10.5,
+        9.0,
     ];
     for (c, w) in widths.iter().enumerate() {
         ws.set_column_width(c as u16, *w)?;
@@ -436,7 +443,7 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
         0,
         0,
         0,
-        14,
+        15,
         "TEMPLATE LAPORAN MANUAL COUNTING LALU LINTAS — DISHUB BANYUMAS",
         &st.banner_title,
     )?;
@@ -445,8 +452,8 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
         1,
         0,
         1,
-        14,
-        "Isi identitas & nama arah di sel biru muda, lalu masukkan angka survei di sheet 'Input 15 Menit'. Tabel, KPI & 3 grafik otomatis terupdate. (MKJI 1997: Motor 0.25, Mobil 1.0, Truk/Bus 1.3)",
+        15,
+        "Isi identitas & nama arah di sel biru muda, lalu masukkan angka survei di sheet 'Input 15 Menit'. Tabel, KPI & 3 grafik otomatis terupdate. (MKJI 1997: Motor 0.25, Mobil 1.0, Bus 1.3, Truk 1.3)",
         &st.banner_sub,
     )?;
     ws.set_row_height(2, 8.0)?;
@@ -460,7 +467,7 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
     ws.write_string_with_format(3, 8, "Petugas", &st.meta_label)?;
     ws.merge_range(3, 9, 3, 11, "[Nama Petugas]", &st.meta_input)?;
     ws.write_string_with_format(3, 12, "Cuaca", &st.meta_label)?;
-    ws.merge_range(3, 13, 3, 14, "Cerah", &st.meta_input)?;
+    ws.merge_range(3, 13, 3, 15, "Cerah", &st.meta_input)?;
 
     // Row 4 (Excel 5): Editable Generic Direction Names (C5, E5, G5, I5)
     ws.set_row_height(4, 22.0)?;
@@ -473,14 +480,14 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
         4,
         10,
         4,
-        14,
+        15,
         "Nama arah otomatis sinkron ke seluruh tabel & grafik. Kosongkan arah tak terpakai.",
         &st.meta_hint,
     )?;
 
     ws.set_row_height(5, 8.0)?;
 
-    // KPI Cards (Rows 6-8 -> Excel 7-9, 5 cards x 3 cols across A..O)
+    // KPI Cards (Rows 6-8 -> Excel 7-9, 5 cards across A..P)
     ws.set_row_height(6, 17.0)?;
     ws.set_row_height(7, 24.0)?;
     ws.set_row_height(8, 16.0)?;
@@ -538,7 +545,7 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
         9,
         11,
         Formula::new(
-            "=IF(MAX('Input 15 Menit'!O6:O101)>0,INDEX('Input 15 Menit'!B6:B101,MATCH(MAX('Input 15 Menit'!O6:O101),'Input 15 Menit'!O6:O101,0)),\"-\")",
+            "=IF(MAX('Input 15 Menit'!S6:S101)>0,INDEX('Input 15 Menit'!B6:B101,MATCH(MAX('Input 15 Menit'!S6:S101),'Input 15 Menit'!S6:S101,0)),\"-\")",
         )
         .set_result("-"),
         &st.kpi_val_text,
@@ -549,24 +556,24 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
         9,
         11,
         Formula::new(
-            "=IF(MAX('Input 15 Menit'!O6:O101)>0,TEXT(MAX('Input 15 Menit'!O6:O101),\"#,##0\")&\" kend.\",\"0 kend.\")",
+            "=IF(MAX('Input 15 Menit'!S6:S101)>0,TEXT(MAX('Input 15 Menit'!S6:S101),\"#,##0\")&\" kend.\",\"0 kend.\")",
         )
         .set_result("0 kend."),
         &st.kpi_sub,
     )?;
 
     // Card 5: PHF
-    ws.merge_range(6, 12, 6, 14, "PEAK HOUR FACTOR (PHF)", &st.kpi_label)?;
+    ws.merge_range(6, 12, 6, 15, "PEAK HOUR FACTOR (PHF)", &st.kpi_label)?;
     write_merged_formula(
         ws,
         7,
         12,
-        14,
-        Formula::new("=IF(B38>0,INDEX(O14:O37,MATCH(MAX(B14:B37),B14:B37,0)),\"-\")")
+        15,
+        Formula::new("=IF(B38>0,INDEX(P14:P37,MATCH(MAX(B14:B37),B14:B37,0)),\"-\")")
             .set_result("-"),
         &st.kpi_val_phf,
     )?;
-    ws.merge_range(8, 12, 8, 14, "Stabilitas arus jam puncak", &st.kpi_sub)?;
+    ws.merge_range(8, 12, 8, 15, "Stabilitas arus jam puncak", &st.kpi_sub)?;
 
     ws.set_row_height(9, 8.0)?;
 
@@ -576,7 +583,7 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
         10,
         0,
         10,
-        14,
+        15,
         "REKAP VOLUME PER JAM (OTOMATIS DARI SHEET 'INPUT 15 MENIT' — 24 JAM PENUH)",
         &st.section_title,
     )?;
@@ -585,10 +592,10 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
     ws.set_row_height(11, 20.0)?;
     ws.write_string_with_format(11, 0, "WAKTU", &st.group_navy)?;
     ws.merge_range(11, 1, 11, 2, "RINGKASAN JAM", &st.group_navy)?;
-    ws.merge_range(11, 3, 11, 5, "JENIS KENDARAAN", &st.group_slate)?;
-    ws.merge_range(11, 6, 11, 9, "RINCIAN ARAH", &st.group_teal)?;
-    ws.merge_range(11, 10, 11, 13, "DETAIL PER 15 MENIT", &st.group_indigo)?;
-    ws.write_string_with_format(11, 14, "PHF", &st.group_navy)?;
+    ws.merge_range(11, 3, 11, 6, "JENIS KENDARAAN", &st.group_slate)?;
+    ws.merge_range(11, 7, 11, 10, "RINCIAN ARAH", &st.group_teal)?;
+    ws.merge_range(11, 11, 11, 14, "DETAIL PER 15 MENIT", &st.group_indigo)?;
+    ws.write_string_with_format(11, 15, "PHF", &st.group_navy)?;
 
     // Column Headers (Row 12 -> Excel 13)
     ws.set_row_height(12, 24.0)?;
@@ -597,7 +604,8 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
     ws.write_string_with_format(12, 2, "SMP", &st.col_hdr)?;
     ws.write_string_with_format(12, 3, "Motor", &st.col_hdr_motor)?;
     ws.write_string_with_format(12, 4, "Mobil", &st.col_hdr_mobil)?;
-    ws.write_string_with_format(12, 5, "Truk/Bus", &st.col_hdr_truk)?;
+    ws.write_string_with_format(12, 5, "Bus", &st.col_hdr_bus)?;
+    ws.write_string_with_format(12, 6, "Truk", &st.col_hdr_truk)?;
     for (idx, (cell_ref, def_lbl)) in [
         ("=C5", "Arah 1"),
         ("=E5", "Arah 2"),
@@ -609,7 +617,7 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
     {
         ws.write_formula_with_format(
             12,
-            6 + idx as u16,
+            7 + idx as u16,
             Formula::new(*cell_ref).set_result(*def_lbl),
             &st.col_hdr,
         )?;
@@ -618,9 +626,9 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
         .iter()
         .enumerate()
     {
-        ws.write_string_with_format(12, 10 + qi as u16, *qlbl, &st.col_hdr)?;
+        ws.write_string_with_format(12, 11 + qi as u16, *qlbl, &st.col_hdr)?;
     }
-    ws.write_string_with_format(12, 14, "PHF", &st.col_hdr)?;
+    ws.write_string_with_format(12, 15, "PHF", &st.col_hdr)?;
 
     // 24 Hour Rows (Rows 13..=36 -> Excel 14..=37)
     for h in 0..24u32 {
@@ -653,20 +661,21 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
         ws.write_formula_with_format(
             r,
             1,
-            Formula::new(format!("=SUM(D{xl}:F{xl})")).set_result("0"),
+            Formula::new(format!("=SUM(D{xl}:G{xl})")).set_result("0"),
             f_tot,
         )?;
         ws.write_formula_with_format(
             r,
             2,
-            Formula::new(format!("=ROUND(D{xl}*0.25+E{xl}*1+F{xl}*1.3,1)")).set_result("0.0"),
+            Formula::new(format!("=ROUND(D{xl}*0.25+E{xl}*1+F{xl}*1.3+G{xl}*1.3,1)"))
+                .set_result("0.0"),
             f_smp,
         )?;
         ws.write_formula_with_format(
             r,
             3,
             Formula::new(format!(
-                "=SUM('Input 15 Menit'!C{s1}:C{s4},'Input 15 Menit'!F{s1}:F{s4},'Input 15 Menit'!I{s1}:I{s4},'Input 15 Menit'!L{s1}:L{s4})"
+                "=SUM('Input 15 Menit'!C{s1}:C{s4},'Input 15 Menit'!G{s1}:G{s4},'Input 15 Menit'!K{s1}:K{s4},'Input 15 Menit'!O{s1}:O{s4})"
             ))
             .set_result("0"),
             f_int,
@@ -675,7 +684,7 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
             r,
             4,
             Formula::new(format!(
-                "=SUM('Input 15 Menit'!D{s1}:D{s4},'Input 15 Menit'!G{s1}:G{s4},'Input 15 Menit'!J{s1}:J{s4},'Input 15 Menit'!M{s1}:M{s4})"
+                "=SUM('Input 15 Menit'!D{s1}:D{s4},'Input 15 Menit'!H{s1}:H{s4},'Input 15 Menit'!L{s1}:L{s4},'Input 15 Menit'!P{s1}:P{s4})"
             ))
             .set_result("0"),
             f_int,
@@ -684,19 +693,28 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
             r,
             5,
             Formula::new(format!(
-                "=SUM('Input 15 Menit'!E{s1}:E{s4},'Input 15 Menit'!H{s1}:H{s4},'Input 15 Menit'!K{s1}:K{s4},'Input 15 Menit'!N{s1}:N{s4})"
+                "=SUM('Input 15 Menit'!E{s1}:E{s4},'Input 15 Menit'!I{s1}:I{s4},'Input 15 Menit'!M{s1}:M{s4},'Input 15 Menit'!Q{s1}:Q{s4})"
+            ))
+            .set_result("0"),
+            f_int,
+        )?;
+        ws.write_formula_with_format(
+            r,
+            6,
+            Formula::new(format!(
+                "=SUM('Input 15 Menit'!F{s1}:F{s4},'Input 15 Menit'!J{s1}:J{s4},'Input 15 Menit'!N{s1}:N{s4},'Input 15 Menit'!R{s1}:R{s4})"
             ))
             .set_result("0"),
             f_int,
         )?;
         // Per-direction hourly sums
-        for (di, (c_start, c_end)) in [("C", "E"), ("F", "H"), ("I", "K"), ("L", "N")]
+        for (di, (c_start, c_end)) in [("C", "F"), ("G", "J"), ("K", "N"), ("O", "R")]
             .iter()
             .enumerate()
         {
             ws.write_formula_with_format(
                 r,
-                6 + di as u16,
+                7 + di as u16,
                 Formula::new(format!(
                     "=SUM('Input 15 Menit'!{c_start}{s1}:{c_end}{s4})"
                 ))
@@ -709,17 +727,17 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
             let slot_xl = s1 + qi;
             ws.write_formula_with_format(
                 r,
-                10 + qi as u16,
-                Formula::new(format!("='Input 15 Menit'!O{slot_xl}")).set_result("0"),
+                11 + qi as u16,
+                Formula::new(format!("='Input 15 Menit'!S{slot_xl}")).set_result("0"),
                 f_int,
             )?;
         }
         // Hourly PHF
         ws.write_formula_with_format(
             r,
-            14,
+            15,
             Formula::new(format!(
-                "=IF(MAX(K{xl}:N{xl})>0,ROUND(MIN(1,B{xl}/(4*MAX(K{xl}:N{xl}))),2),0)"
+                "=IF(MAX(L{xl}:O{xl})>0,ROUND(MIN(1,B{xl}/(4*MAX(L{xl}:O{xl}))),2),0)"
             ))
             .set_result("0.00"),
             f_phf,
@@ -730,7 +748,7 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
     let peak_rule = ConditionalFormatFormula::new()
         .set_rule("=AND($B14>0,$B14=MAX($B$14:$B$37))")
         .set_format(&st.peak_cf);
-    ws.add_conditional_format(13, 0, 36, 14, &peak_rule)?;
+    ws.add_conditional_format(13, 0, 36, 15, &peak_rule)?;
 
     // Row 37 (Excel 38): TOTAL 24 JAM
     ws.set_row_height(37, 22.0)?;
@@ -747,7 +765,7 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
         Formula::new("=ROUND(SUM(C14:C37),1)").set_result("0.0"),
         &st.total_smp,
     )?;
-    for c in 3..=13u16 {
+    for c in 3..=14u16 {
         let let_c = col_letter(c);
         ws.write_formula_with_format(
             37,
@@ -758,15 +776,15 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
     }
     ws.write_formula_with_format(
         37,
-        14,
-        Formula::new("=IF(B38>0,INDEX(O14:O37,MATCH(MAX(B14:B37),B14:B37,0)),0)")
+        15,
+        Formula::new("=IF(B38>0,INDEX(P14:P37,MATCH(MAX(B14:B37),B14:B37,0)),0)")
             .set_result("0.00"),
         &st.total_phf,
     )?;
 
     ws.set_row_height(38, 12.0)?;
 
-    // Mini-Table Left (Cols 0..=3, Rows 39..=44 -> Excel 40..=45): Komposisi
+    // Mini-Table Left (Cols 0..=3, Rows 39..=45 -> Excel 40..=46): Komposisi
     ws.set_row_height(39, 21.0)?;
     ws.merge_range(39, 0, 39, 3, "KOMPOSISI JENIS KENDARAAN", &st.section_title)?;
     ws.set_row_height(40, 21.0)?;
@@ -778,7 +796,8 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
     for (i, (lbl, ref_f, weight)) in [
         ("Motor", "=D38", 0.25f64),
         ("Mobil", "=E38", 1.0f64),
-        ("Truk/Bus", "=F38", 1.3f64),
+        ("Bus", "=F38", 1.3f64),
+        ("Truk", "=G38", 1.3f64),
     ]
     .iter()
     .enumerate()
@@ -817,43 +836,44 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
         )?;
     }
 
-    ws.set_row_height(44, 21.0)?;
-    ws.write_string_with_format(44, 0, "TOTAL", &st.total_label)?;
+    ws.set_row_height(45, 21.0)?;
+    ws.write_string_with_format(45, 0, "TOTAL", &st.total_label)?;
     ws.write_formula_with_format(
-        44,
+        45,
         1,
-        Formula::new("=SUM(B42:B44)").set_result("0"),
+        Formula::new("=SUM(B42:B45)").set_result("0"),
         &st.total_int,
     )?;
     ws.write_formula_with_format(
-        44,
+        45,
         2,
-        Formula::new("=SUM(C42:C44)").set_result("0.0"),
+        Formula::new("=SUM(C42:C45)").set_result("0.0"),
         &st.total_pct,
     )?;
     ws.write_formula_with_format(
-        44,
+        45,
         3,
-        Formula::new("=ROUND(SUM(D42:D44),1)").set_result("0.0"),
+        Formula::new("=ROUND(SUM(D42:D45),1)").set_result("0.0"),
         &st.total_smp,
     )?;
 
-    // Mini-Table Right (Cols 5..=10, Rows 39..=45 -> Excel 40..=46): Perbandingan Antar Arah
-    ws.merge_range(39, 5, 39, 10, "PERBANDINGAN ANTAR ARAH", &st.section_title)?;
+    // Mini-Table Right (Cols 5..=11, Rows 39..=45 -> Excel 40..=46): Perbandingan Antar Arah
+    ws.merge_range(39, 5, 39, 11, "PERBANDINGAN ANTAR ARAH", &st.section_title)?;
     ws.write_string_with_format(40, 5, "Arah / Zona", &st.col_hdr_left)?;
     ws.write_string_with_format(40, 6, "Motor", &st.col_hdr_motor)?;
     ws.write_string_with_format(40, 7, "Mobil", &st.col_hdr_mobil)?;
-    ws.write_string_with_format(40, 8, "Truk/Bus", &st.col_hdr_truk)?;
-    ws.write_string_with_format(40, 9, "Total", &st.col_hdr)?;
-    ws.write_string_with_format(40, 10, "Proporsi", &st.col_hdr)?;
+    ws.write_string_with_format(40, 8, "Bus", &st.col_hdr_bus)?;
+    ws.write_string_with_format(40, 9, "Truk", &st.col_hdr_truk)?;
+    ws.write_string_with_format(40, 10, "Total", &st.col_hdr)?;
+    ws.write_string_with_format(40, 11, "Proporsi", &st.col_hdr)?;
 
     let dir_specs = [
-        ("=C5", "Arah 1", "C", "D", "E"),
-        ("=E5", "Arah 2", "F", "G", "H"),
-        ("=G5", "Arah 3", "I", "J", "K"),
-        ("=I5", "Arah 4", "L", "M", "N"),
+        ("=C5", "Arah 1", "C", "D", "E", "F"),
+        ("=E5", "Arah 2", "G", "H", "I", "J"),
+        ("=G5", "Arah 3", "K", "L", "M", "N"),
+        ("=I5", "Arah 4", "O", "P", "Q", "R"),
     ];
-    for (i, (name_ref, def_lbl, cm, cb, ct)) in dir_specs.iter().enumerate() {
+    for (i, (name_ref, def_lbl, cm, cb, cbu, ct)) in dir_specs.iter().enumerate() {
         let r = 41 + i as u32;
         let xl = r + 1;
         ws.set_row_height(r, 19.0)?;
@@ -888,26 +908,31 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
         ws.write_formula_with_format(
             r,
             8,
-            Formula::new(format!("='Input 15 Menit'!{ct}102")).set_result("0"),
+            Formula::new(format!("='Input 15 Menit'!{cbu}102")).set_result("0"),
             f_int,
         )?;
         ws.write_formula_with_format(
             r,
             9,
-            Formula::new(format!("=SUM(G{xl}:I{xl})")).set_result("0"),
-            f_bold,
+            Formula::new(format!("='Input 15 Menit'!{ct}102")).set_result("0"),
+            f_int,
         )?;
         ws.write_formula_with_format(
             r,
             10,
-            Formula::new(format!("=IF($J$46>0,J{xl}/$J$46,0)")).set_result("0.0"),
+            Formula::new(format!("=SUM(G{xl}:J{xl})")).set_result("0"),
+            f_bold,
+        )?;
+        ws.write_formula_with_format(
+            r,
+            11,
+            Formula::new(format!("=IF($K$46>0,K{xl}/$K$46,0)")).set_result("0.0"),
             f_pct,
         )?;
     }
 
-    ws.set_row_height(45, 21.0)?;
     ws.write_string_with_format(45, 5, "TOTAL", &st.total_label)?;
-    for c in 6..=9u16 {
+    for c in 6..=10u16 {
         let let_c = col_letter(c);
         ws.write_formula_with_format(
             45,
@@ -918,8 +943,8 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
     }
     ws.write_formula_with_format(
         45,
-        10,
-        Formula::new("=SUM(K42:K45)").set_result("0.0"),
+        11,
+        Formula::new("=SUM(L42:L45)").set_result("0.0"),
         &st.total_pct,
     )?;
 
@@ -927,10 +952,10 @@ fn build_summary_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError>
     insert_three_charts(
         ws,
         SHEET_SUMMARY,
-        47,
-        (13, 36, 0, 3, 4, 5, 12),
-        (41, 43, 0, 1),
-        (41, 44, 5, 9),
+        48,
+        (13, 36, 0, 3, 4, 5, 6, 12),
+        (41, 44, 0, 1),
+        (41, 44, 5, 10),
         5,
     )?;
 
@@ -944,7 +969,8 @@ fn build_input_15m_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxErro
     ws.set_freeze_panes(5, 2)?;
 
     let widths = [
-        15.0, 16.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 11.0, 10.5,
+        15.0, 16.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0,
+        9.0, 11.0, 10.5,
     ];
     for (c, w) in widths.iter().enumerate() {
         ws.set_column_width(c as u16, *w)?;
@@ -956,7 +982,7 @@ fn build_input_15m_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxErro
         0,
         0,
         0,
-        15,
+        19,
         "INPUT MANUAL COUNTING — INTERVAL 15 MENIT (24 JAM)",
         &st.banner_title,
     )?;
@@ -965,7 +991,7 @@ fn build_input_15m_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxErro
         1,
         0,
         1,
-        15,
+        19,
         "Isi angka kendaraan di sel biru muda (bilangan bulat >= 0). Edit nama arah di sheet 'Ringkasan & Grafik' baris 5. Total & SMP otomatis terhitung.",
         &st.banner_sub,
     )?;
@@ -983,30 +1009,31 @@ fn build_input_15m_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxErro
     .iter()
     .enumerate()
     {
-        let c1 = 2 + (idx as u16) * 3;
+        let c1 = 2 + (idx as u16) * 4;
         write_merged_formula(
             ws,
             3,
             c1,
-            c1 + 2,
+            c1 + 3,
             Formula::new(*cell_ref).set_result(*def_lbl),
             &st.group_dirs[idx],
         )?;
     }
-    ws.merge_range(3, 14, 3, 15, "OTOMATIS", &st.group_navy)?;
+    ws.merge_range(3, 18, 3, 19, "OTOMATIS", &st.group_navy)?;
 
     // Column Headers (Row 4 -> Excel 5)
     ws.set_row_height(4, 22.0)?;
     ws.write_string_with_format(4, 0, "Jam (WIB)", &st.col_hdr_left)?;
     ws.write_string_with_format(4, 1, "Interval 15 Menit", &st.col_hdr_left)?;
     for dir_i in 0..4u16 {
-        let base = 2 + dir_i * 3;
+        let base = 2 + dir_i * 4;
         ws.write_string_with_format(4, base, "Motor", &st.col_hdr_motor)?;
         ws.write_string_with_format(4, base + 1, "Mobil", &st.col_hdr_mobil)?;
-        ws.write_string_with_format(4, base + 2, "Truk/Bus", &st.col_hdr_truk)?;
+        ws.write_string_with_format(4, base + 2, "Bus", &st.col_hdr_bus)?;
+        ws.write_string_with_format(4, base + 3, "Truk", &st.col_hdr_truk)?;
     }
-    ws.write_string_with_format(4, 14, "Total Slot", &st.col_hdr)?;
-    ws.write_string_with_format(4, 15, "SMP Slot", &st.col_hdr)?;
+    ws.write_string_with_format(4, 18, "Total Slot", &st.col_hdr)?;
+    ws.write_string_with_format(4, 19, "SMP Slot", &st.col_hdr)?;
 
     // 96 Slots (Rows 5..=100 -> Excel 6..=101)
     for h in 0..24u32 {
@@ -1053,20 +1080,20 @@ fn build_input_15m_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxErro
 
             ws.write_string_with_format(r, 0, &hour_lbl, f_lbl)?;
             ws.write_string_with_format(r, 1, &slot_lbl, f_lbl)?;
-            for c in 2..=13u16 {
+            for c in 2..=17u16 {
                 ws.write_blank(r, c, f_inp)?;
             }
             ws.write_formula_with_format(
                 r,
-                14,
-                Formula::new(format!("=SUM(C{xl}:N{xl})")).set_result("0"),
+                18,
+                Formula::new(format!("=SUM(C{xl}:R{xl})")).set_result("0"),
                 f_tot,
             )?;
             ws.write_formula_with_format(
                 r,
-                15,
+                19,
                 Formula::new(format!(
-                    "=ROUND((C{xl}+F{xl}+I{xl}+L{xl})*0.25+(D{xl}+G{xl}+J{xl}+M{xl})*1+(E{xl}+H{xl}+K{xl}+N{xl})*1.3,1)"
+                    "=ROUND((C{xl}+G{xl}+K{xl}+O{xl})*0.25+(D{xl}+H{xl}+L{xl}+P{xl})*1+(E{xl}+I{xl}+M{xl}+Q{xl})*1.3+(F{xl}+J{xl}+N{xl}+R{xl})*1.3,1)"
                 ))
                 .set_result("0.0"),
                 f_smp,
@@ -1074,14 +1101,14 @@ fn build_input_15m_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxErro
         }
     }
 
-    // Data validation on all input cells C6:N101
+    // Data validation on all input cells C6:R101
     let dv = whole_nonneg_validation()?;
-    ws.add_data_validation(5, 2, 100, 13, &dv)?;
+    ws.add_data_validation(5, 2, 100, 17, &dv)?;
 
     // Row 101 (Excel 102): TOTAL 24 JAM
     ws.set_row_height(101, 22.0)?;
     ws.merge_range(101, 0, 101, 1, "TOTAL 24 JAM", &st.total_label)?;
-    for c in 2..=14u16 {
+    for c in 2..=18u16 {
         let let_c = col_letter(c);
         ws.write_formula_with_format(
             101,
@@ -1092,8 +1119,8 @@ fn build_input_15m_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxErro
     }
     ws.write_formula_with_format(
         101,
-        15,
-        Formula::new("=ROUND(SUM(P6:P101),1)").set_result("0.0"),
+        19,
+        Formula::new("=ROUND(SUM(T6:T101),1)").set_result("0.0"),
         &st.total_smp,
     )?;
 
@@ -1107,8 +1134,8 @@ fn build_input_1h_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError
     ws.set_freeze_panes(10, 1)?;
 
     let widths = [
-        16.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 10.5, 10.5, 10.5, 11.5,
-        10.5,
+        16.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 9.0,
+        10.5, 10.5, 10.5, 10.5, 11.5, 10.5,
     ];
     for (c, w) in widths.iter().enumerate() {
         ws.set_column_width(c as u16, *w)?;
@@ -1120,7 +1147,7 @@ fn build_input_1h_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError
         0,
         0,
         0,
-        17,
+        22,
         "INPUT MANUAL COUNTING — RINGKAS PER 1 JAM (ALTERNATIF)",
         &st.banner_title,
     )?;
@@ -1129,55 +1156,55 @@ fn build_input_1h_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError
         1,
         0,
         1,
-        17,
+        22,
         "Gunakan sheet ini JIKA survei hanya mencatat total per 1 jam (tanpa rincian 15 menit). Isi sel biru muda; total, SMP, jam puncak & 3 grafik otomatis terhitung di sheet ini.",
         &st.banner_sub,
     )?;
     ws.set_row_height(2, 8.0)?;
 
-    // 3 KPI Cards (Rows 3-5 -> Excel 4-6, 6 cols each across A..R)
+    // 3 KPI Cards (Rows 3-5 -> Excel 4-6, across A..W)
     ws.set_row_height(3, 17.0)?;
     ws.set_row_height(4, 24.0)?;
     ws.set_row_height(5, 16.0)?;
 
-    ws.merge_range(3, 0, 3, 5, "TOTAL KENDARAAN (1 JAM)", &st.kpi_label)?;
+    ws.merge_range(3, 0, 3, 6, "TOTAL KENDARAAN (1 JAM)", &st.kpi_label)?;
     write_merged_formula(
         ws,
         4,
         0,
-        5,
-        Formula::new("=Q35").set_result("0"),
+        6,
+        Formula::new("=V35").set_result("0"),
         &st.kpi_val_int,
     )?;
-    ws.merge_range(5, 0, 5, 5, "kendaraan / 24 jam", &st.kpi_sub)?;
+    ws.merge_range(5, 0, 5, 6, "kendaraan / 24 jam", &st.kpi_sub)?;
 
-    ws.merge_range(3, 6, 3, 11, "TOTAL SMP (MKJI 1997)", &st.kpi_label)?;
+    ws.merge_range(3, 7, 3, 14, "TOTAL SMP (MKJI 1997)", &st.kpi_label)?;
     write_merged_formula(
         ws,
         4,
-        6,
-        11,
-        Formula::new("=R35").set_result("0.0"),
+        7,
+        14,
+        Formula::new("=W35").set_result("0.0"),
         &st.kpi_val_dec,
     )?;
-    ws.merge_range(5, 6, 5, 11, "Satuan Mobil Penumpang", &st.kpi_sub)?;
+    ws.merge_range(5, 7, 5, 14, "Satuan Mobil Penumpang", &st.kpi_sub)?;
 
-    ws.merge_range(3, 12, 3, 17, "JAM PUNCAK", &st.kpi_label)?;
+    ws.merge_range(3, 15, 3, 22, "JAM PUNCAK", &st.kpi_label)?;
     write_merged_formula(
         ws,
         4,
-        12,
-        17,
-        Formula::new("=IF(Q35>0,INDEX(A11:A34,MATCH(MAX(Q11:Q34),Q11:Q34,0)),\"-\")")
+        15,
+        22,
+        Formula::new("=IF(V35>0,INDEX(A11:A34,MATCH(MAX(V11:V34),V11:V34,0)),\"-\")")
             .set_result("-"),
         &st.kpi_val_text,
     )?;
     write_merged_formula(
         ws,
         5,
-        12,
-        17,
-        Formula::new("=IF(Q35>0,TEXT(MAX(Q11:Q34),\"#,##0\")&\" kend.\",\"0 kend.\")")
+        15,
+        22,
+        Formula::new("=IF(V35>0,TEXT(MAX(V11:V34),\"#,##0\")&\" kend.\",\"0 kend.\")")
             .set_result("0 kend."),
         &st.kpi_sub,
     )?;
@@ -1190,7 +1217,7 @@ fn build_input_1h_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError
         7,
         0,
         7,
-        17,
+        22,
         "INPUT & REKAP PER 1 JAM (24 JAM PENUH)",
         &st.section_title,
     )?;
@@ -1207,32 +1234,34 @@ fn build_input_1h_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError
     .iter()
     .enumerate()
     {
-        let c1 = 1 + (idx as u16) * 3;
+        let c1 = 1 + (idx as u16) * 4;
         write_merged_formula(
             ws,
             8,
             c1,
-            c1 + 2,
+            c1 + 3,
             Formula::new(*cell_ref).set_result(*def_lbl),
             &st.group_dirs[idx],
         )?;
     }
-    ws.merge_range(8, 13, 8, 17, "RINGKASAN OTOMATIS", &st.group_navy)?;
+    ws.merge_range(8, 17, 8, 22, "RINGKASAN OTOMATIS", &st.group_navy)?;
 
     // Column Headers (Row 9 -> Excel 10)
     ws.set_row_height(9, 23.0)?;
     ws.write_string_with_format(9, 0, "Jam (WIB)", &st.col_hdr_left)?;
     for dir_i in 0..4u16 {
-        let base = 1 + dir_i * 3;
+        let base = 1 + dir_i * 4;
         ws.write_string_with_format(9, base, "Motor", &st.col_hdr_motor)?;
         ws.write_string_with_format(9, base + 1, "Mobil", &st.col_hdr_mobil)?;
-        ws.write_string_with_format(9, base + 2, "Truk/Bus", &st.col_hdr_truk)?;
+        ws.write_string_with_format(9, base + 2, "Bus", &st.col_hdr_bus)?;
+        ws.write_string_with_format(9, base + 3, "Truk", &st.col_hdr_truk)?;
     }
-    ws.write_string_with_format(9, 13, "Motor", &st.col_hdr_motor)?;
-    ws.write_string_with_format(9, 14, "Mobil", &st.col_hdr_mobil)?;
-    ws.write_string_with_format(9, 15, "Truk/Bus", &st.col_hdr_truk)?;
-    ws.write_string_with_format(9, 16, "Total", &st.col_hdr)?;
-    ws.write_string_with_format(9, 17, "SMP", &st.col_hdr)?;
+    ws.write_string_with_format(9, 17, "Motor", &st.col_hdr_motor)?;
+    ws.write_string_with_format(9, 18, "Mobil", &st.col_hdr_mobil)?;
+    ws.write_string_with_format(9, 19, "Bus", &st.col_hdr_bus)?;
+    ws.write_string_with_format(9, 20, "Truk", &st.col_hdr_truk)?;
+    ws.write_string_with_format(9, 21, "Total", &st.col_hdr)?;
+    ws.write_string_with_format(9, 22, "SMP", &st.col_hdr)?;
 
     // 24 Hourly Input Rows (Rows 10..=33 -> Excel 11..=34)
     for h in 0..24u32 {
@@ -1259,53 +1288,60 @@ fn build_input_1h_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError
         };
 
         ws.write_string_with_format(r, 0, format!("{h:02}:00 - {h:02}:59"), f_lbl)?;
-        for c in 1..=12u16 {
+        for c in 1..=16u16 {
             ws.write_blank(r, c, f_inp)?;
         }
         ws.write_formula_with_format(
             r,
-            13,
-            Formula::new(format!("=B{xl}+E{xl}+H{xl}+K{xl}")).set_result("0"),
+            17,
+            Formula::new(format!("=B{xl}+F{xl}+J{xl}+N{xl}")).set_result("0"),
             f_int,
         )?;
         ws.write_formula_with_format(
             r,
-            14,
-            Formula::new(format!("=C{xl}+F{xl}+I{xl}+L{xl}")).set_result("0"),
+            18,
+            Formula::new(format!("=C{xl}+G{xl}+K{xl}+O{xl}")).set_result("0"),
             f_int,
         )?;
         ws.write_formula_with_format(
             r,
-            15,
-            Formula::new(format!("=D{xl}+G{xl}+J{xl}+M{xl}")).set_result("0"),
+            19,
+            Formula::new(format!("=D{xl}+H{xl}+L{xl}+P{xl}")).set_result("0"),
             f_int,
         )?;
         ws.write_formula_with_format(
             r,
-            16,
-            Formula::new(format!("=SUM(N{xl}:P{xl})")).set_result("0"),
+            20,
+            Formula::new(format!("=E{xl}+I{xl}+M{xl}+Q{xl}")).set_result("0"),
+            f_int,
+        )?;
+        ws.write_formula_with_format(
+            r,
+            21,
+            Formula::new(format!("=SUM(R{xl}:U{xl})")).set_result("0"),
             f_bold,
         )?;
         ws.write_formula_with_format(
             r,
-            17,
-            Formula::new(format!("=ROUND(N{xl}*0.25+O{xl}*1+P{xl}*1.3,1)")).set_result("0.0"),
+            22,
+            Formula::new(format!("=ROUND(R{xl}*0.25+S{xl}*1+T{xl}*1.3+U{xl}*1.3,1)"))
+                .set_result("0.0"),
             f_smp,
         )?;
     }
 
     let dv = whole_nonneg_validation()?;
-    ws.add_data_validation(10, 1, 33, 12, &dv)?;
+    ws.add_data_validation(10, 1, 33, 16, &dv)?;
 
     let peak_rule = ConditionalFormatFormula::new()
-        .set_rule("=AND($Q11>0,$Q11=MAX($Q$11:$Q$34))")
+        .set_rule("=AND($V11>0,$V11=MAX($V$11:$V$34))")
         .set_format(&st.peak_cf);
-    ws.add_conditional_format(10, 0, 33, 17, &peak_rule)?;
+    ws.add_conditional_format(10, 0, 33, 22, &peak_rule)?;
 
     // Row 34 (Excel 35): TOTAL 24 JAM
     ws.set_row_height(34, 22.0)?;
     ws.write_string_with_format(34, 0, "TOTAL 24 JAM", &st.total_label)?;
-    for c in 1..=16u16 {
+    for c in 1..=21u16 {
         let let_c = col_letter(c);
         ws.write_formula_with_format(
             34,
@@ -1316,14 +1352,14 @@ fn build_input_1h_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError
     }
     ws.write_formula_with_format(
         34,
-        17,
-        Formula::new("=ROUND(SUM(R11:R34),1)").set_result("0.0"),
+        22,
+        Formula::new("=ROUND(SUM(W11:W34),1)").set_result("0.0"),
         &st.total_smp,
     )?;
 
     ws.set_row_height(35, 12.0)?;
 
-    // Mini-Table Left (Cols 0..=3, Rows 36..=41 -> Excel 37..=42): Komposisi
+    // Mini-Table Left (Cols 0..=3, Rows 36..=42 -> Excel 37..=43): Komposisi
     ws.set_row_height(36, 21.0)?;
     ws.merge_range(36, 0, 36, 3, "KOMPOSISI JENIS KENDARAAN", &st.section_title)?;
     ws.set_row_height(37, 21.0)?;
@@ -1333,9 +1369,10 @@ fn build_input_1h_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError
     ws.write_string_with_format(37, 3, "Nilai SMP", &st.col_hdr)?;
 
     for (i, (lbl, ref_f, weight)) in [
-        ("Motor", "=N35", 0.25f64),
-        ("Mobil", "=O35", 1.0f64),
-        ("Truk/Bus", "=P35", 1.3f64),
+        ("Motor", "=R35", 0.25f64),
+        ("Mobil", "=S35", 1.0f64),
+        ("Bus", "=T35", 1.3f64),
+        ("Truk", "=U35", 1.3f64),
     ]
     .iter()
     .enumerate()
@@ -1363,7 +1400,7 @@ fn build_input_1h_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError
         ws.write_formula_with_format(
             r,
             2,
-            Formula::new(format!("=IF($Q$35>0,B{xl}/$Q$35,0)")).set_result("0.0"),
+            Formula::new(format!("=IF($V$35>0,B{xl}/$V$35,0)")).set_result("0.0"),
             f_pct,
         )?;
         ws.write_formula_with_format(
@@ -1374,43 +1411,44 @@ fn build_input_1h_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError
         )?;
     }
 
-    ws.set_row_height(41, 21.0)?;
-    ws.write_string_with_format(41, 0, "TOTAL", &st.total_label)?;
+    ws.set_row_height(42, 21.0)?;
+    ws.write_string_with_format(42, 0, "TOTAL", &st.total_label)?;
     ws.write_formula_with_format(
-        41,
+        42,
         1,
-        Formula::new("=SUM(B39:B41)").set_result("0"),
+        Formula::new("=SUM(B39:B42)").set_result("0"),
         &st.total_int,
     )?;
     ws.write_formula_with_format(
-        41,
+        42,
         2,
-        Formula::new("=SUM(C39:C41)").set_result("0.0"),
+        Formula::new("=SUM(C39:C42)").set_result("0.0"),
         &st.total_pct,
     )?;
     ws.write_formula_with_format(
-        41,
+        42,
         3,
-        Formula::new("=ROUND(SUM(D39:D41),1)").set_result("0.0"),
+        Formula::new("=ROUND(SUM(D39:D42),1)").set_result("0.0"),
         &st.total_smp,
     )?;
 
-    // Mini-Table Right (Cols 5..=10, Rows 36..=42 -> Excel 37..=43): Perbandingan Arah
-    ws.merge_range(36, 5, 36, 10, "PERBANDINGAN ANTAR ARAH", &st.section_title)?;
+    // Mini-Table Right (Cols 5..=11, Rows 36..=42 -> Excel 37..=43): Perbandingan Arah
+    ws.merge_range(36, 5, 36, 11, "PERBANDINGAN ANTAR ARAH", &st.section_title)?;
     ws.write_string_with_format(37, 5, "Arah / Zona", &st.col_hdr_left)?;
     ws.write_string_with_format(37, 6, "Motor", &st.col_hdr_motor)?;
     ws.write_string_with_format(37, 7, "Mobil", &st.col_hdr_mobil)?;
-    ws.write_string_with_format(37, 8, "Truk/Bus", &st.col_hdr_truk)?;
-    ws.write_string_with_format(37, 9, "Total", &st.col_hdr)?;
-    ws.write_string_with_format(37, 10, "Proporsi", &st.col_hdr)?;
+    ws.write_string_with_format(37, 8, "Bus", &st.col_hdr_bus)?;
+    ws.write_string_with_format(37, 9, "Truk", &st.col_hdr_truk)?;
+    ws.write_string_with_format(37, 10, "Total", &st.col_hdr)?;
+    ws.write_string_with_format(37, 11, "Proporsi", &st.col_hdr)?;
 
     let dir_specs = [
-        ("='Ringkasan & Grafik'!C5", "Arah 1", "B", "C", "D"),
-        ("='Ringkasan & Grafik'!E5", "Arah 2", "E", "F", "G"),
-        ("='Ringkasan & Grafik'!G5", "Arah 3", "H", "I", "J"),
-        ("='Ringkasan & Grafik'!I5", "Arah 4", "K", "L", "M"),
+        ("='Ringkasan & Grafik'!C5", "Arah 1", "B", "C", "D", "E"),
+        ("='Ringkasan & Grafik'!E5", "Arah 2", "F", "G", "H", "I"),
+        ("='Ringkasan & Grafik'!G5", "Arah 3", "J", "K", "L", "M"),
+        ("='Ringkasan & Grafik'!I5", "Arah 4", "N", "O", "P", "Q"),
     ];
-    for (i, (name_ref, def_lbl, cm, cb, ct)) in dir_specs.iter().enumerate() {
+    for (i, (name_ref, def_lbl, cm, cb, cbu, ct)) in dir_specs.iter().enumerate() {
         let r = 38 + i as u32;
         let xl = r + 1;
         ws.set_row_height(r, 19.0)?;
@@ -1445,26 +1483,31 @@ fn build_input_1h_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError
         ws.write_formula_with_format(
             r,
             8,
-            Formula::new(format!("={ct}35")).set_result("0"),
+            Formula::new(format!("={cbu}35")).set_result("0"),
             f_int,
         )?;
         ws.write_formula_with_format(
             r,
             9,
-            Formula::new(format!("=SUM(G{xl}:I{xl})")).set_result("0"),
-            f_bold,
+            Formula::new(format!("={ct}35")).set_result("0"),
+            f_int,
         )?;
         ws.write_formula_with_format(
             r,
             10,
-            Formula::new(format!("=IF($J$43>0,J{xl}/$J$43,0)")).set_result("0.0"),
+            Formula::new(format!("=SUM(G{xl}:J{xl})")).set_result("0"),
+            f_bold,
+        )?;
+        ws.write_formula_with_format(
+            r,
+            11,
+            Formula::new(format!("=IF($K$43>0,K{xl}/$K$43,0)")).set_result("0.0"),
             f_pct,
         )?;
     }
 
-    ws.set_row_height(42, 21.0)?;
     ws.write_string_with_format(42, 5, "TOTAL", &st.total_label)?;
-    for c in 6..=9u16 {
+    for c in 6..=10u16 {
         let let_c = col_letter(c);
         ws.write_formula_with_format(
             42,
@@ -1475,8 +1518,8 @@ fn build_input_1h_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError
     }
     ws.write_formula_with_format(
         42,
-        10,
-        Formula::new("=SUM(K39:K42)").set_result("0.0"),
+        11,
+        Formula::new("=SUM(L39:L42)").set_result("0.0"),
         &st.total_pct,
     )?;
 
@@ -1484,10 +1527,10 @@ fn build_input_1h_sheet(ws: &mut Worksheet, st: &Styles) -> Result<(), XlsxError
     insert_three_charts(
         ws,
         SHEET_INPUT_1H,
-        44,
-        (10, 33, 0, 13, 14, 15, 9),
-        (38, 40, 0, 1),
-        (38, 41, 5, 9),
+        45,
+        (10, 33, 0, 17, 18, 19, 20, 9),
+        (38, 41, 0, 1),
+        (38, 41, 5, 10),
         7,
     )?;
 
@@ -1500,19 +1543,24 @@ fn insert_three_charts(
     ws: &mut Worksheet,
     sheet_name: &str,
     chart1_row: u32,
-    hourly: (u32, u32, u16, u16, u16, u16, u32), // (r1, r2, cat_c, motor_c, mobil_c, truk_c, hdr_r)
-    comp: (u32, u32, u16, u16),                  // (r1, r2, cat_c, val_c)
-    dirs: (u32, u32, u16, u16),                  // (r1, r2, cat_c, val_c)
+    hourly: (u32, u32, u16, u16, u16, u16, u16, u32), // (r1, r2, cat_c, motor_c, mobil_c, bus_c, truk_c, hdr_r)
+    comp: (u32, u32, u16, u16),                       // (r1, r2, cat_c, val_c)
+    dirs: (u32, u32, u16, u16),                       // (r1, r2, cat_c, val_c)
     chart3_col: u16,
 ) -> Result<(), XlsxError> {
-    let (hr1, hr2, hcat, cm, cb, ct, hhdr) = hourly;
+    let (hr1, hr2, hcat, cm, cb, cbu, ct, hhdr) = hourly;
     let mut c1 = Chart::new(ChartType::ColumnStacked);
     c1.set_width(920).set_height(340);
     c1.title().set_name("Tren Volume Lalu Lintas Per Jam (24 Jam)");
     c1.legend().set_position(ChartLegendPosition::Top);
     c1.x_axis().set_name("Jam (WIB)");
     c1.y_axis().set_name("Jumlah Kendaraan");
-    for (col_idx, hex) in [(cm, COL_MOTOR), (cb, COL_MOBIL), (ct, COL_TRUK)] {
+    for (col_idx, hex) in [
+        (cm, COL_MOTOR),
+        (cb, COL_MOBIL),
+        (cbu, COL_BUS),
+        (ct, COL_TRUK),
+    ] {
         c1.add_series()
             .set_name((sheet_name, hhdr, col_idx))
             .set_categories((sheet_name, hr1, hcat, hr2, hcat))
@@ -1535,6 +1583,9 @@ fn insert_three_charts(
         ),
         ChartPoint::new().set_format(
             ChartFormat::new().set_solid_fill(ChartSolidFill::new().set_color(rgb(COL_MOBIL))),
+        ),
+        ChartPoint::new().set_format(
+            ChartFormat::new().set_solid_fill(ChartSolidFill::new().set_color(rgb(COL_BUS))),
         ),
         ChartPoint::new().set_format(
             ChartFormat::new().set_solid_fill(ChartSolidFill::new().set_color(rgb(COL_TRUK))),
