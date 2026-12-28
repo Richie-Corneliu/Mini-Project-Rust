@@ -177,16 +177,17 @@ def test_history_dates_traffic_data_and_avg_per_hour_basis(tmp_path):
     try:
         # Live partial-hour node: 100 vehicles across two 15-min slots (= 0.5 active h)
         srv.update_node_data(nid, {
-            "motor": 60, "mobil": 30, "truk": 10,
+            "motor": 60, "mobil": 25, "bus": 5, "truk": 10,
             "occupancy": 5, "fps": 25.0,
             "start_time": time.time() - 1800.0,
             "slot_counts": {
-                "10:00": {"motor": 30, "mobil": 15, "truk": 5, "total": 50},
-                "10:15": {"motor": 30, "mobil": 15, "truk": 5, "total": 50},
+                "10:00": {"motor": 30, "mobil": 12, "bus": 3, "truk": 5, "total": 50},
+                "10:15": {"motor": 30, "mobil": 13, "bus": 2, "truk": 5, "total": 50},
             },
             "session_starts": ["10:10"],
         })
         live_node = client.get("/api/v1/traffic-data").json()["nodes"][nid]
+        assert live_node["bus"] == 5
         assert live_node["avg_per_hour"] == 200
         assert live_node["avg_basis_label"] == "dari 0.5 jam aktif"
         assert live_node["session_starts"] == ["10:10"]

@@ -192,12 +192,12 @@ def test_stats_store_by_direction_persistence_and_legacy_reload(tmp_path):
     reloaded.load()
     node = reloaded.node("node_01")
     assert node["by_direction"] == {
-        "Arah ke Alun-Alun": {"motor": 0, "mobil": 1, "truk": 0},
-        "Arah ke Sokaraja": {"motor": 1, "mobil": 0, "truk": 0},
+        "Arah ke Alun-Alun": {"motor": 0, "mobil": 1, "bus": 0, "truk": 0},
+        "Arah ke Sokaraja": {"motor": 1, "mobil": 0, "bus": 0, "truk": 0},
     }
     assert node["slot_counts"]["08:00"]["by_direction"] == {
-        "Arah ke Alun-Alun": {"motor": 0, "mobil": 1, "truk": 0},
-        "Arah ke Sokaraja": {"motor": 1, "mobil": 0, "truk": 0},
+        "Arah ke Alun-Alun": {"motor": 0, "mobil": 1, "bus": 0, "truk": 0},
+        "Arah ke Sokaraja": {"motor": 1, "mobil": 0, "bus": 0, "truk": 0},
     }
 
     # seed_counter restores counts_by_direction
@@ -312,26 +312,26 @@ def test_api_zones_endpoints_and_csv_row_per_direction(monkeypatch, tmp_path):
         # GET /api/v1/traffic-data includes labeled zones + by_direction
         td = client.get("/api/v1/traffic-data").json()["nodes"]["dir_node"]
         assert len(td["zones"]) == 2
-        assert td["by_direction"]["Arah ke Alun-Alun"] == {"motor": 4, "mobil": 2, "truk": 1}
+        assert td["by_direction"]["Arah ke Alun-Alun"] == {"motor": 4, "mobil": 2, "bus": 0, "truk": 1}
 
         # GET /api/v1/export-csv/{node_id} outputs row-per-direction with Arah column
         csv_resp = client.get("/api/v1/export-csv/dir_node")
         assert csv_resp.status_code == 200
         rows = _csv_rows(csv_resp.text)
-        assert rows[0] == ["Interval Waktu", "Arah", "Motor", "Mobil", "Truk/Bus", "Total"]
+        assert rows[0] == ["Interval Waktu", "Arah", "Motor", "Mobil", "Bus", "Truk", "Total"]
 
         # 08:00 slot expanded into 2 ordered rows ("Arah ke Alun-Alun" before "Arah ke Sokaraja")
         rows_08 = [r for r in rows if r[0] == "08:05 (system start) - 08:15"]
         assert rows_08 == [
-            ["08:05 (system start) - 08:15", "Arah ke Alun-Alun", "4", "2", "1", "7"],
-            ["08:05 (system start) - 08:15", "Arah ke Sokaraja", "3", "2", "0", "5"],
+            ["08:05 (system start) - 08:15", "Arah ke Alun-Alun", "4", "2", "0", "1", "7"],
+            ["08:05 (system start) - 08:15", "Arah ke Sokaraja", "3", "2", "0", "0", "5"],
         ]
         # 09:00 legacy slot without by_direction emits single row with "Semua"
         rows_09 = [r for r in rows if r[0] == "09:00 - 09:15"]
-        assert rows_09 == [["09:00 - 09:15", "Semua", "3", "1", "1", "5"]]
+        assert rows_09 == [["09:00 - 09:15", "Semua", "3", "1", "0", "1", "5"]]
 
         # Total row sums actual totals (no double counting)
-        assert rows[-1] == ["TOTAL", "Semua", "10", "5", "2", "17"]
+        assert rows[-1] == ["TOTAL", "Semua", "10", "5", "0", "2", "17"]
     finally:
         srv.register_zone_update_hook(None)
         srv.clear_commands("dir_node")

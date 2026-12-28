@@ -125,15 +125,31 @@ def test_nodes_crud_endpoints_auth_and_lifecycle_hooks(monkeypatch, tmp_path):
         assert raw_yaml["nodes"][0]["source"] == "rtsp://admin:SecretPass@10.0.0.1/stream1"
         assert events[-1] == ("update", "node_01", False, "Simpang Lama Edited")
 
-        # PUT with new source reports source_changed=True
+        # PUT with new source reports source_changed=True and validates bus fields
         u2 = client.put(
             "/api/v1/nodes/node_01",
             headers=hdr,
-            json={"source": "rtsp://admin:NewPass@10.0.0.1/stream2"},
+            json={
+                "source": "rtsp://admin:NewPass@10.0.0.1/stream2",
+                "bus_min_area": 9500,
+                "bus_min_height_ratio": 0.055,
+                "car_min_area": 3200,
+            },
         )
         assert u2.status_code == 200
         assert u2.json()["source_changed"] is True
+        assert u2.json()["node"]["bus_min_area"] == 9500.0
+        assert u2.json()["node"]["bus_min_height_ratio"] == 0.055
+        assert u2.json()["node"]["car_min_area"] == 3200.0
         assert events[-1][2] is True
+
+        # Negative bus_min_height_ratio is rejected
+        bad_bus = client.put(
+            "/api/v1/nodes/node_01",
+            headers=hdr,
+            json={"bus_min_height_ratio": -0.01},
+        )
+        assert bad_bus.status_code == 400
 
         # DELETE shifts active focus and removes node from traffic-data
         client.post("/api/v1/set-focus/node_02", headers=hdr)

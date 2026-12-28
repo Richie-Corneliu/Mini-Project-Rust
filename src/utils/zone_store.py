@@ -331,11 +331,18 @@ def create_node_entry(payload: dict, path=None) -> dict:
         }
         if payload.get("car_min_area") is not None:
             entry["car_min_area"] = float(payload["car_min_area"])
+        if payload.get("bus_min_area") is not None:
+            entry["bus_min_area"] = float(payload["bus_min_area"])
         if payload.get("truck_min_height_ratio") is not None:
             ratio = float(payload["truck_min_height_ratio"])
             if ratio < 0.0:
                 raise ValueError("truck_min_height_ratio must be >= 0")
             entry["truck_min_height_ratio"] = ratio
+        if payload.get("bus_min_height_ratio") is not None:
+            ratio = float(payload["bus_min_height_ratio"])
+            if ratio < 0.0:
+                raise ValueError("bus_min_height_ratio must be >= 0")
+            entry["bus_min_height_ratio"] = ratio
         if payload.get("enabled") is False:
             entry["enabled"] = False
         if payload.get("allowed_directions") is not None:
@@ -403,6 +410,11 @@ def update_node_entry(
         for num_key in ("truck_min_area", "car_min_area", "scale_far", "scale_near"):
             if num_key in updates and updates[num_key] is not None:
                 target[num_key] = float(updates[num_key])
+        if "bus_min_area" in updates:
+            if updates["bus_min_area"] is None:
+                target.pop("bus_min_area", None)
+            else:
+                target["bus_min_area"] = float(updates["bus_min_area"])
         if "truck_min_height_ratio" in updates:
             if updates["truck_min_height_ratio"] is None:
                 target.pop("truck_min_height_ratio", None)
@@ -411,6 +423,14 @@ def update_node_entry(
                 if ratio < 0.0:
                     raise ValueError("truck_min_height_ratio must be >= 0")
                 target["truck_min_height_ratio"] = ratio
+        if "bus_min_height_ratio" in updates:
+            if updates["bus_min_height_ratio"] is None:
+                target.pop("bus_min_height_ratio", None)
+            else:
+                ratio = float(updates["bus_min_height_ratio"])
+                if ratio < 0.0:
+                    raise ValueError("bus_min_height_ratio must be >= 0")
+                target["bus_min_height_ratio"] = ratio
         if "allowed_directions" in updates:
             dirs = updates["allowed_directions"]
             if dirs is None or dirs == []:

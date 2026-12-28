@@ -19,7 +19,7 @@
         integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
         crossorigin="">
   <!-- ?v= busts the browser cache on each edit; bump it when css/js changes -->
-  <link rel="stylesheet" href="css/style.css?v=18">
+  <link rel="stylesheet" href="css/style.css?v=19">
 </head>
 <body>
 
@@ -113,8 +113,12 @@
             <span>Mobil</span>
             <strong id="hover-mobil">0</strong>
           </div>
+          <div class="hover-count-cell hc-bus">
+            <span>Bus</span>
+            <strong id="hover-bus">0</strong>
+          </div>
           <div class="hover-count-cell hc-truk">
-            <span>Truk/Bus</span>
+            <span>Truk</span>
             <strong id="hover-truk">0</strong>
           </div>
         </div>
@@ -150,12 +154,14 @@
           <div class="class-split" aria-label="Sebaran kelas kendaraan jaringan">
             <span class="class-seg seg-motor" id="class-split-motor" title="Motor"></span>
             <span class="class-seg seg-mobil" id="class-split-mobil" title="Mobil"></span>
-            <span class="class-seg seg-truk" id="class-split-truk" title="Truk/Bus"></span>
+            <span class="class-seg seg-bus" id="class-split-bus" title="Bus"></span>
+            <span class="class-seg seg-truk" id="class-split-truk" title="Truk"></span>
           </div>
           <div class="class-split-key" aria-hidden="true">
             <span><i class="dot-motor"></i>Motor</span>
             <span><i class="dot-mobil"></i>Mobil</span>
-            <span><i class="dot-truk"></i>Truk/Bus</span>
+            <span><i class="dot-bus"></i>Bus</span>
+            <span><i class="dot-truk"></i>Truk</span>
           </div>
         </div>
 
@@ -294,8 +300,12 @@
               <span class="metric-label">MOBIL</span>
               <strong class="metric-val" id="count-mobil">0</strong>
             </article>
+            <article class="metric-cell mc-bus">
+              <span class="metric-label">BUS</span>
+              <strong class="metric-val" id="count-bus">0</strong>
+            </article>
             <article class="metric-cell mc-truk">
-              <span class="metric-label">TRUK/BUS</span>
+              <span class="metric-label">TRUK</span>
               <strong class="metric-val" id="count-truk">0</strong>
             </article>
           </section>
@@ -393,7 +403,8 @@
               <ul class="chart-legend" aria-label="Keterangan warna kelas kendaraan">
                 <li><i class="dot-motor"></i>Motor</li>
                 <li><i class="dot-mobil"></i>Mobil</li>
-                <li><i class="dot-truk"></i>Truk/Bus</li>
+                <li><i class="dot-bus"></i>Bus</li>
+                <li><i class="dot-truk"></i>Truk</li>
               </ul>
             </div>
 
@@ -424,7 +435,8 @@
                     <th>Interval</th>
                     <th>Motor</th>
                     <th>Mobil</th>
-                    <th>Truk/Bus</th>
+                    <th>Bus</th>
+                    <th>Truk</th>
                     <th>Total</th>
                   </tr>
                 </thead>
@@ -517,11 +529,31 @@
                   <label for="crud-height-ratio">Min Height Ratio</label>
                   <span class="field-help">
                     <button type="button" class="field-help-btn" aria-label="Penjelasan Min Height Ratio" aria-expanded="false" aria-describedby="help-height-ratio">!</button>
-                    <span class="field-help-popover" id="help-height-ratio" role="tooltip">Batas tinggi minimal kendaraan dibanding tinggi layar kamera. Berguna menahan pantulan lampu di aspal basah saat hujan atau mobil yang melebar ke samping agar tidak salah dianggap truk/bus.</span>
+                    <span class="field-help-popover" id="help-height-ratio" role="tooltip">Batas tinggi minimal kendaraan dibanding tinggi layar kamera. Berguna menahan pantulan lampu di aspal basah saat hujan atau mobil yang melebar ke samping agar tidak salah dianggap truk atau bus.</span>
                   </span>
                 </div>
                 <input type="number" step="0.005" min="0" max="1" id="crud-height-ratio" placeholder="0.06">
               </div>
+            </div>
+            <div class="crud-row-2">
+              <div class="crud-field">
+                <div class="crud-field-label">
+                  <label for="crud-bus-area">Bus Min Area (px&sup2;)</label>
+                </div>
+                <input type="number" step="100" id="crud-bus-area" placeholder="auto (0.75x truk)">
+              </div>
+              <div class="crud-field">
+                <div class="crud-field-label">
+                  <label for="crud-bus-height-ratio">Bus Min Height Ratio</label>
+                </div>
+                <input type="number" step="0.005" min="0" max="1" id="crud-bus-height-ratio" placeholder="auto (0.85x truk)">
+              </div>
+            </div>
+            <div class="crud-field">
+              <div class="crud-field-label">
+                <label for="crud-car-area">Car Min Area (px&sup2;)</label>
+              </div>
+              <input type="number" step="100" id="crud-car-area" placeholder="3000">
             </div>
             <div class="crud-row-2">
               <div class="crud-field">
@@ -539,7 +571,7 @@
                   <label for="crud-scale-near">Scale Near</label>
                   <span class="field-help">
                     <button type="button" class="field-help-btn" aria-label="Penjelasan Scale Near" aria-expanded="false" aria-describedby="help-scale-near">!</button>
-                    <span class="field-help-popover" id="help-scale-near" role="tooltip">Faktor pembesar ambang ukuran saat kendaraan mendekat ke bagian bawah kamera. Angka lebih besar mencegah mobil pribadi atau pikap yang tampak besar di dekat kamera salah dihitung sebagai truk/bus.</span>
+                    <span class="field-help-popover" id="help-scale-near" role="tooltip">Faktor pembesar ambang ukuran saat kendaraan mendekat ke bagian bawah kamera. Angka lebih besar mencegah mobil pribadi atau pikap yang tampak besar di dekat kamera salah dihitung sebagai truk atau bus.</span>
                   </span>
                 </div>
                 <input type="number" step="0.01" min="0.1" id="crud-scale-near" placeholder="1.85">
@@ -569,6 +601,6 @@
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
           integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
           crossorigin="" defer></script>
-  <script src="js/app.js?v=17" defer></script>
+  <script src="js/app.js?v=19" defer></script>
 </body>
 </html>

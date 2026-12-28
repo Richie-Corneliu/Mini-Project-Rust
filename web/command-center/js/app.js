@@ -95,6 +95,7 @@ const el = {
   classSplit: {
     motor: byId("class-split-motor"),
     mobil: byId("class-split-mobil"),
+    bus: byId("class-split-bus"),
     truk: byId("class-split-truk"),
   },
 
@@ -122,6 +123,7 @@ const el = {
 
   countMotor: byId("count-motor"),
   countMobil: byId("count-mobil"),
+  countBus: byId("count-bus"),
   countTruk: byId("count-truk"),
   avgHour: byId("avg-hour"),
   avgBasis: byId("avg-basis"),
@@ -164,6 +166,7 @@ const el = {
   hoverVideoEmpty: byId("hover-video-empty"),
   hoverMotor: byId("hover-motor"),
   hoverMobil: byId("hover-mobil"),
+  hoverBus: byId("hover-bus"),
   hoverTruk: byId("hover-truk"),
 
   crudModal: byId("node-crud-modal"),
@@ -182,6 +185,9 @@ const el = {
   crudPickMapBtn: byId("crud-pick-map-btn"),
   crudTruckArea: byId("crud-truck-area"),
   crudHeightRatio: byId("crud-height-ratio"),
+  crudBusArea: byId("crud-bus-area"),
+  crudBusHeightRatio: byId("crud-bus-height-ratio"),
+  crudCarArea: byId("crud-car-area"),
   crudScaleFar: byId("crud-scale-far"),
   crudScaleNear: byId("crud-scale-near"),
   crudDirections: byId("crud-directions"),
@@ -225,7 +231,9 @@ let calViewYear = Number(todayWibDate.slice(0, 4)) || new Date().getFullYear();
 let calViewMonth = (Number(todayWibDate.slice(5, 7)) || 1) - 1;
 let lastDatesFetchAt = 0;
 
-const total = (node) => node.motor + node.mobil + node.truk;
+const total = (node) =>
+  (Number(node.motor) || 0) + (Number(node.mobil) || 0) +
+  (Number(node.bus) || 0) + (Number(node.truk) || 0);
 const fmtNum = (n) => Number(n || 0).toLocaleString("id-ID");
 
 const STREAM_BADGE = {
@@ -347,6 +355,7 @@ function updateHoverPreviewMeta(node) {
   el.hoverStreamBadge.className = "status-pill " + badgeCls;
   el.hoverMotor.textContent = fmtNum(node.motor);
   el.hoverMobil.textContent = fmtNum(node.mobil);
+  if (el.hoverBus) el.hoverBus.textContent = fmtNum(node.bus);
   el.hoverTruk.textContent = fmtNum(node.truk);
 }
 
@@ -493,6 +502,7 @@ function renderMenu() {
   const grand = list.reduce((sum, node) => sum + total(node), 0);
   const sumMotor = list.reduce((sum, node) => sum + (Number(node.motor) || 0), 0);
   const sumMobil = list.reduce((sum, node) => sum + (Number(node.mobil) || 0), 0);
+  const sumBus = list.reduce((sum, node) => sum + (Number(node.bus) || 0), 0);
   const sumTruk = list.reduce((sum, node) => sum + (Number(node.truk) || 0), 0);
 
   el.totalKendaraan.textContent = fmtNum(grand);
@@ -508,8 +518,8 @@ function renderMenu() {
   if (el.filterCountLancar) el.filterCountLancar.textContent = lancarCnt;
   if (el.filterCountCongested) el.filterCountCongested.textContent = congestedCnt;
 
-  const classMap = { motor: sumMotor, mobil: sumMobil, truk: sumTruk };
-  ["motor", "mobil", "truk"].forEach((k) => {
+  const classMap = { motor: sumMotor, mobil: sumMobil, bus: sumBus, truk: sumTruk };
+  ["motor", "mobil", "bus", "truk"].forEach((k) => {
     const seg = el.classSplit[k];
     if (!seg) return;
     seg.dataset.count = classMap[k];
@@ -544,11 +554,13 @@ function renderMenu() {
     const occ = Math.max(0, Math.min(100, Number(node.occupancy) || 0));
     const m = Number(node.motor) || 0;
     const c = Number(node.mobil) || 0;
+    const b = Number(node.bus) || 0;
     const t = Number(node.truk) || 0;
     const denom = vol || 1;
-    const pm = vol ? (m / denom) * 100 : 33.4;
-    const pc = vol ? (c / denom) * 100 : 33.3;
-    const pt = vol ? (t / denom) * 100 : 33.3;
+    const pm = vol ? (m / denom) * 100 : 25;
+    const pc = vol ? (c / denom) * 100 : 25;
+    const pb = vol ? (b / denom) * 100 : 25;
+    const pt = vol ? (t / denom) * 100 : 25;
 
     return (
       '<li><button type="button" class="menu-item" data-id="' + node.id +
@@ -570,11 +582,13 @@ function renderMenu() {
         '<div class="menu-class-bar" aria-hidden="true">' +
           '<i class="cb-motor" style="width:' + pm.toFixed(1) + '%"></i>' +
           '<i class="cb-mobil" style="width:' + pc.toFixed(1) + '%"></i>' +
+          '<i class="cb-bus" style="width:' + pb.toFixed(1) + '%"></i>' +
           '<i class="cb-truk" style="width:' + pt.toFixed(1) + '%"></i>' +
         "</div>" +
         '<div class="menu-breakdown">' +
           '<span><i class="bd-motor"></i>' + fmtNum(m) + " Mtr</span>" +
           '<span><i class="bd-mobil"></i>' + fmtNum(c) + " Mbl</span>" +
+          '<span><i class="bd-bus"></i>' + fmtNum(b) + " Bus</span>" +
           '<span><i class="bd-truk"></i>' + fmtNum(t) + " Trk</span>" +
         "</div>" +
       "</button></li>"
@@ -1552,9 +1566,10 @@ function aggregateSlotByDirection(node) {
     if (!bd || typeof bd !== "object") return;
     Object.entries(bd).forEach(([name, counts]) => {
       if (!counts || typeof counts !== "object") return;
-      if (!agg[name]) agg[name] = { motor: 0, mobil: 0, truk: 0 };
+      if (!agg[name]) agg[name] = { motor: 0, mobil: 0, bus: 0, truk: 0 };
       agg[name].motor += Number(counts.motor) || 0;
       agg[name].mobil += Number(counts.mobil) || 0;
+      agg[name].bus += Number(counts.bus) || 0;
       agg[name].truk += Number(counts.truk) || 0;
     });
   });
@@ -1597,14 +1612,16 @@ function renderDirectionSummary(node, liveNode) {
       const b = byDir[name] || {};
       const m = Number(b.motor) || 0;
       const c = Number(b.mobil) || 0;
+      const bus = Number(b.bus) || 0;
       const t = Number(b.truk) || 0;
       return {
         name,
         color: colorMap.get(name) || ZONE_SWATCHES[idx % ZONE_SWATCHES.length],
         motor: m,
         mobil: c,
+        bus,
         truk: t,
-        total: m + c + t,
+        total: m + c + bus + t,
       };
     });
 
@@ -1645,7 +1662,8 @@ function renderDirectionSummary(node, liveNode) {
         '<div class="dir-row-breakdown">' +
           '<span><i class="bd-motor"></i>Motor ' + fmtNum(item.motor) + "</span>" +
           '<span><i class="bd-mobil"></i>Mobil ' + fmtNum(item.mobil) + "</span>" +
-          '<span><i class="bd-truk"></i>Truk/Bus ' + fmtNum(item.truk) + "</span>" +
+          '<span><i class="bd-bus"></i>Bus ' + fmtNum(item.bus) + "</span>" +
+          '<span><i class="bd-truk"></i>Truk ' + fmtNum(item.truk) + "</span>" +
         "</div>" +
       "</div>"
     );
@@ -1667,6 +1685,7 @@ function renderAnalytics(node) {
 
   el.countMotor.textContent = fmtNum(node.motor);
   el.countMobil.textContent = fmtNum(node.mobil);
+  if (el.countBus) el.countBus.textContent = fmtNum(node.bus);
   el.countTruk.textContent = fmtNum(node.truk);
 
   el.avgHour.textContent = fmtNum(averagePerHour(node));
@@ -1699,50 +1718,56 @@ function chartData(node) {
   const raw = node.hourlyCounts || {};
   const cm = Number(node.motor) || 0;
   const cb = Number(node.mobil) || 0;
+  const cbus = Number(node.bus) || 0;
   const ct = Number(node.truk) || 0;
-  const csum = cm + cb + ct;
+  const csum = cm + cb + cbus + ct;
 
   const hours = Array.from({ length: 24 }, (_, h) => String(h).padStart(2, "0"));
   return hours.map((hour) => {
     const b = raw[hour];
     let motor = 0;
     let mobil = 0;
+    let bus = 0;
     let truk = 0;
     let tot = 0;
 
     if (b != null && typeof b === "object") {
       motor = Number(b.motor) || 0;
       mobil = Number(b.mobil) || 0;
+      bus = Number(b.bus) || 0;
       truk = Number(b.truk) || 0;
-      tot = Number(b.total) || motor + mobil + truk;
+      tot = Number(b.total) || motor + mobil + bus + truk;
     } else {
       tot = Number(b || 0);
     }
 
-    const sum = motor + mobil + truk;
+    const sum = motor + mobil + bus + truk;
     if (tot > sum) {
       const gap = tot - sum;
       if (csum > 0) {
         const gm = Math.floor((gap * cm) / csum);
         const gb = Math.floor((gap * cb) / csum);
+        const gbus = Math.floor((gap * cbus) / csum);
         motor += gm;
         mobil += gb;
-        truk += Math.max(0, gap - gm - gb);
+        bus += gbus;
+        truk += Math.max(0, gap - gm - gb - gbus);
       } else {
         motor += gap;
       }
     }
-    return { hour, motor, mobil, truk, total: tot };
+    return { hour, motor, mobil, bus, truk, total: tot };
   });
 }
 
 const CLASS_META = [
   { key: "motor", label: "Motor" },
   { key: "mobil", label: "Mobil" },
-  { key: "truk", label: "Truk/Bus" },
+  { key: "bus", label: "Bus" },
+  { key: "truk", label: "Truk" },
 ];
 
-const SEG_ORDER = ["motor", "mobil", "truk"];
+const SEG_ORDER = ["motor", "mobil", "bus", "truk"];
 
 let chartKey = "";
 
@@ -1899,6 +1924,7 @@ function renderSlotDetail(node, points) {
   const starts = node.sessionStarts || [];
   let sumM = 0;
   let sumC = 0;
+  let sumB = 0;
   let sumT = 0;
   let sumTot = 0;
 
@@ -1907,22 +1933,26 @@ function renderSlotDetail(node, points) {
     const b = slots[skey] || {};
     let motor = 0;
     let mobil = 0;
+    let bus = 0;
     let truk = 0;
     let tot = 0;
     if (selectedDirection) {
       const db = (b.by_direction && b.by_direction[selectedDirection]) || {};
       motor = Number(db.motor) || 0;
       mobil = Number(db.mobil) || 0;
+      bus = Number(db.bus) || 0;
       truk = Number(db.truk) || 0;
-      tot = motor + mobil + truk;
+      tot = motor + mobil + bus + truk;
     } else {
       motor = Number(b.motor) || 0;
       mobil = Number(b.mobil) || 0;
+      bus = Number(b.bus) || 0;
       truk = Number(b.truk) || 0;
-      tot = Math.max(Number(b.total) || 0, motor + mobil + truk);
+      tot = Math.max(Number(b.total) || 0, motor + mobil + bus + truk);
     }
     sumM += motor;
     sumC += mobil;
+    sumB += bus;
     sumT += truk;
     sumTot += tot;
 
@@ -1935,6 +1965,7 @@ function renderSlotDetail(node, points) {
       "<td>" + label + "</td>" +
       "<td>" + fmtNum(motor) + "</td>" +
       "<td>" + fmtNum(mobil) + "</td>" +
+      "<td>" + fmtNum(bus) + "</td>" +
       "<td>" + fmtNum(truk) + "</td>" +
       "<td><b>" + fmtNum(tot) + "</b></td>" +
       "</tr>"
@@ -1951,6 +1982,7 @@ function renderSlotDetail(node, points) {
         "<td>" + footLabel + "</td>" +
         '<td class="ft-motor">' + fmtNum(sumM) + "</td>" +
         '<td class="ft-mobil">' + fmtNum(sumC) + "</td>" +
+        '<td class="ft-bus">' + fmtNum(sumB) + "</td>" +
         '<td class="ft-truk">' + fmtNum(sumT) + "</td>" +
         '<td class="ft-total">' + fmtNum(sumTot) + "</td>" +
       "</tr>";
@@ -2000,7 +2032,7 @@ function renderChart(node) {
 
   el.chart.setAttribute(
     "aria-label",
-    "Diagram batang bertumpuk jumlah kendaraan 24 jam: motor, mobil, truk/bus. " +
+    "Diagram batang bertumpuk jumlah kendaraan 24 jam: motor, mobil, bus, truk. " +
     "Puncak " + peak + " kendaraan."
   );
 }
@@ -2052,6 +2084,9 @@ async function loadRegistry() {
       lng: incoming.lng != null ? incoming.lng : (prev && prev.lng),
       source: incoming.source != null ? incoming.source : (prev && prev.source) || "",
       truckMinArea: incoming.truck_min_area != null ? incoming.truck_min_area : (prev && prev.truckMinArea),
+      carMinArea: incoming.car_min_area != null ? incoming.car_min_area : (prev && prev.carMinArea),
+      busMinArea: incoming.bus_min_area != null ? incoming.bus_min_area : (prev && prev.busMinArea),
+      busMinHeightRatio: incoming.bus_min_height_ratio != null ? incoming.bus_min_height_ratio : (prev && prev.busMinHeightRatio),
       scaleFar: incoming.scale_far != null ? incoming.scale_far : (prev && prev.scaleFar),
       scaleNear: incoming.scale_near != null ? incoming.scale_near : (prev && prev.scaleNear),
       truckMinHeightRatio: incoming.truck_min_height_ratio != null ? incoming.truck_min_height_ratio : (prev && prev.truckMinHeightRatio),
@@ -2059,6 +2094,7 @@ async function loadRegistry() {
       zones: incoming.zones || (prev && prev.zones) || [],
       motor: (prev && prev.motor) || 0,
       mobil: (prev && prev.mobil) || 0,
+      bus: (prev && prev.bus) || 0,
       truk: (prev && prev.truk) || 0,
       byDirection: (prev && prev.byDirection) || {},
       occupancy: (prev && prev.occupancy) || 0,
@@ -2086,6 +2122,9 @@ function mapNodePayload(id, incoming, prev) {
     lng: incoming.lng != null ? incoming.lng : (prev && prev.lng),
     source: prev ? prev.source : "",
     truckMinArea: prev ? prev.truckMinArea : null,
+    carMinArea: prev ? prev.carMinArea : null,
+    busMinArea: prev ? prev.busMinArea : null,
+    busMinHeightRatio: prev ? prev.busMinHeightRatio : null,
     scaleFar: prev ? prev.scaleFar : null,
     scaleNear: prev ? prev.scaleNear : null,
     truckMinHeightRatio: prev ? prev.truckMinHeightRatio : null,
@@ -2093,6 +2132,7 @@ function mapNodePayload(id, incoming, prev) {
     zones: incoming.zones || (prev && prev.zones) || [],
     motor: incoming.motor || 0,
     mobil: incoming.mobil || 0,
+    bus: incoming.bus || 0,
     truk: incoming.truk || 0,
     byDirection: incoming.by_direction != null
       ? incoming.by_direction : (prev && prev.byDirection) || {},
@@ -2205,6 +2245,9 @@ function resetCrudForm(editNode) {
     el.crudLng.value = editNode.lng != null ? Number(editNode.lng).toFixed(6) : "";
     el.crudTruckArea.value = editNode.truckMinArea != null ? editNode.truckMinArea : "";
     el.crudHeightRatio.value = editNode.truckMinHeightRatio != null ? editNode.truckMinHeightRatio : "";
+    if (el.crudBusArea) el.crudBusArea.value = editNode.busMinArea != null ? editNode.busMinArea : "";
+    if (el.crudBusHeightRatio) el.crudBusHeightRatio.value = editNode.busMinHeightRatio != null ? editNode.busMinHeightRatio : "";
+    if (el.crudCarArea) el.crudCarArea.value = editNode.carMinArea != null ? editNode.carMinArea : "";
     el.crudScaleFar.value = editNode.scaleFar != null ? editNode.scaleFar : "";
     el.crudScaleNear.value = editNode.scaleNear != null ? editNode.scaleNear : "";
     el.crudDirections.value = Array.isArray(editNode.allowedDirections) ? editNode.allowedDirections.join(", ") : "";
@@ -2222,6 +2265,9 @@ function resetCrudForm(editNode) {
     el.crudLng.value = "";
     el.crudTruckArea.value = "";
     el.crudHeightRatio.value = "";
+    if (el.crudBusArea) el.crudBusArea.value = "";
+    if (el.crudBusHeightRatio) el.crudBusHeightRatio.value = "";
+    if (el.crudCarArea) el.crudCarArea.value = "";
     el.crudScaleFar.value = "";
     el.crudScaleNear.value = "";
     el.crudDirections.value = "";
@@ -2596,6 +2642,19 @@ if (el.crudForm) {
     }
     if (el.crudTruckArea.value.trim() !== "") {
       payload.truck_min_area = Number(el.crudTruckArea.value);
+    }
+    if (el.crudCarArea && el.crudCarArea.value.trim() !== "") {
+      payload.car_min_area = Number(el.crudCarArea.value);
+    }
+    if (el.crudBusArea && el.crudBusArea.value.trim() !== "") {
+      payload.bus_min_area = Number(el.crudBusArea.value);
+    } else if (crudEditingId && el.crudBusArea) {
+      payload.bus_min_area = null;
+    }
+    if (el.crudBusHeightRatio && el.crudBusHeightRatio.value.trim() !== "") {
+      payload.bus_min_height_ratio = Number(el.crudBusHeightRatio.value);
+    } else if (crudEditingId && el.crudBusHeightRatio) {
+      payload.bus_min_height_ratio = null;
     }
     if (el.crudScaleFar.value.trim() !== "") {
       payload.scale_far = Number(el.crudScaleFar.value);

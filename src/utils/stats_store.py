@@ -35,9 +35,9 @@ DEFAULT_STATS_FILE = "logs/daily_stats.json"
 DEFAULT_SAVE_INTERVAL_SEC = 5.0
 DEFAULT_MIN_PERSIST_UPTIME_SEC = 900.0
 
-# ZoneCounter bucket label -> stored/API key. The counter calls it "truk/bus"
-# while the snapshot schema (main.py, server.py) calls it "truk".
-LABEL_KEYS = (("motor", "motor"), ("mobil", "mobil"), ("truk/bus", "truk"))
+# Stored/API class keys (KBBI & MKJI 1997 canonical 4-class taxonomy).
+# Legacy archives may omit "bus" (defaults to 0) and store "truk" as "truk/bus".
+LABEL_KEYS = (("motor", "motor"), ("mobil", "mobil"), ("bus", "bus"), ("truk", "truk"))
 
 
 def today_wib() -> str:
@@ -82,7 +82,7 @@ def format_slot_interval(slot_hhmm: str, session_starts=None) -> str:
 
 
 def blank_node() -> dict:
-    return {"total": 0, "counts": {"motor": 0, "mobil": 0, "truk": 0},
+    return {"total": 0, "counts": {"motor": 0, "mobil": 0, "bus": 0, "truk": 0},
             "by_direction": {},
             "hourly_counts": {}, "slot_counts": {}, "session_starts": []}
 
@@ -172,9 +172,10 @@ def normalize_node(raw) -> dict:
         agg = {}
         for sb in node["slot_counts"].values():
             for dname, db in (sb.get("by_direction") or {}).items():
-                dst = agg.setdefault(dname, {"motor": 0, "mobil": 0, "truk": 0})
+                dst = agg.setdefault(dname, {"motor": 0, "mobil": 0, "bus": 0, "truk": 0})
                 dst["motor"] += db["motor"]
                 dst["mobil"] += db["mobil"]
+                dst["bus"] += db["bus"]
                 dst["truk"] += db["truk"]
         by_dir = agg
     node["by_direction"] = by_dir
@@ -212,19 +213,27 @@ def seed_counter(counter, node) -> None:
     if hasattr(counter, "counts_by_direction") and node.get("by_direction"):
         for dname, db in node["by_direction"].items():
             dst = counter.counts_by_direction.setdefault(
-                dname, {"motor": 0, "mobil": 0, "truk": 0}
+                dname, {"motor": 0, "mobil": 0, "bus": 0, "truk": 0}
             )
             dst["motor"] = int(db.get("motor", 0))
             dst["mobil"] = int(db.get("mobil", 0))
+            dst["bus"] = int(db.get("bus", 0))
             dst["truk"] = int(db.get("truk", 0))
 
 
+def _event_bucket_key(name: str) -> str:
+    if name == "bus":
+        return "bus"
+    if name == "truk" or name == "truk/bus" or name.startswith("truk"):
+        return "truk"
+    return name
+
+
 def _apply_event_bucket(bucket: dict, ev: dict) -> None:
-    name = ev["class_name"]
-    key = "truk" if name.startswith("truk") else name
+    key = _event_bucket_key(ev["class_name"])
     old = ev.get("reattributed_from")
     if old:
-        okey = "truk" if old.startswith("truk") else old
+        okey = _event_bucket_key(old)
         if okey in bucket:
             bucket[okey] = max(0, bucket[okey] - 1)
     if key in bucket:   # unknown label: skip, never crash counting
@@ -241,7 +250,7 @@ def fold_hourly_counts(hourly_counts: dict, events, hour=None) -> None:
     if not events:
         return
     hour = hour or hour_wib()
-    bucket = hourly_counts.setdefault(hour, {"motor": 0, "mobil": 0, "truk": 0})
+    bucket = hourly_counts.setdefault(hour, {"motor": 0, "mobil": 0, "bus": 0, "truk": 0})
     for ev in events:
         _apply_event_bucket(bucket, ev)
 
@@ -254,11 +263,11 @@ def fold_slot_counts(slot_counts: dict, hourly_counts: Optional[dict],
     slot_key = slot or slot_wib()
     hh = slot_key[:2]
     sb = slot_counts.setdefault(
-        slot_key, {"motor": 0, "mobil": 0, "truk": 0, "total": 0}
+        slot_key, {"motor": 0, "mobil": 0, "bus": 0, "truk": 0, "total": 0}
     )
     hb = None
     if hourly_counts is not None:
-        hb = hourly_counts.setdefault(hh, {"motor": 0, "mobil": 0, "truk": 0})
+        hb = hourly_counts.setdefault(hh, {"motor": 0, "mobil": 0, "bus": 0, "truk": 0})
     for ev in events:
         _apply_event_bucket(sb, ev)
         if hb is not None:
@@ -266,9 +275,9 @@ def fold_slot_counts(slot_counts: dict, hourly_counts: Optional[dict],
         dname = str(ev.get("zone_name") or ev.get("direction") or "").strip()
         if dname:
             bd = sb.setdefault("by_direction", {})
-            db = bd.setdefault(dname, {"motor": 0, "mobil": 0, "truk": 0})
+            db = bd.setdefault(dname, {"motor": 0, "mobil": 0, "bus": 0, "truk": 0})
             _apply_event_bucket(db, ev)
-    sb["total"] = sb["motor"] + sb["mobil"] + sb["truk"]
+    sb["total"] = sb["motor"] + sb["mobil"] + sb["bus"] + sb["truk"]
 
 
 class StatsStore:
@@ -411,11 +420,12 @@ class StatsStore:
                         continue
                     motor = max(0, int(bucket.get("motor", 0)))
                     mobil = max(0, int(bucket.get("mobil", 0)))
+                    bus = max(0, int(bucket.get("bus", 0)))
                     truk = max(0, int(bucket.get("truk", bucket.get("truk/bus", 0))))
-                    if motor + mobil + truk < threshold:
+                    if motor + mobil + bus + truk < threshold:
                         pruned += 1
                     else:
-                        kept[str(hour)] = {"motor": motor, "mobil": mobil, "truk": truk}
+                        kept[str(hour)] = {"motor": motor, "mobil": mobil, "bus": bus, "truk": truk}
                 node["hourly_counts"] = kept
                 slots = node.get("slot_counts")
                 if isinstance(slots, dict) and slots:
@@ -426,10 +436,11 @@ class StatsStore:
                     agg_dir = {}
                     for sb in kept_slots.values():
                         for dname, db in (sb.get("by_direction") or {}).items():
-                            dst = agg_dir.setdefault(dname, {"motor": 0, "mobil": 0, "truk": 0})
+                            dst = agg_dir.setdefault(dname, {"motor": 0, "mobil": 0, "bus": 0, "truk": 0})
                             dst["motor"] += int(db.get("motor", 0))
                             dst["mobil"] += int(db.get("mobil", 0))
-                            dst["truk"] += int(db.get("truk", 0))
+                            dst["bus"] += int(db.get("bus", 0))
+                            dst["truk"] += int(db.get("truk", db.get("truk/bus", 0)))
                     if agg_dir or node.get("by_direction"):
                         node["by_direction"] = agg_dir
                 recomputed = {

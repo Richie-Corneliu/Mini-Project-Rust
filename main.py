@@ -91,6 +91,9 @@ def save_zones(config_path, zones, zone_cfgs):
         yaml.safe_dump(c, f, allow_unicode=True, sort_keys=False)
 
 
+COUNTER_LABELS = {2: "mobil", 3: "motor", 5: "bus", 7: "truk"}
+
+
 def _seed_api_from_stats(stats, allowed_ids=None):
     """Publish the restored snapshot before the first frame arrives.
 
@@ -103,6 +106,7 @@ def _seed_api_from_stats(stats, allowed_ids=None):
         seed_node_data(node_id, {
             "motor": node["counts"]["motor"],
             "mobil": node["counts"]["mobil"],
+            "bus": node["counts"]["bus"],
             "truk": node["counts"]["truk"],
             "by_direction": dict(node.get("by_direction", {})),
             "hourly_counts": node["hourly_counts"],
@@ -122,6 +126,9 @@ def _build_detector(cfg, polygons=None):
                     truck_min_area=dc.get("truck_min_area", 12000),
                     car_min_area=dc.get("car_min_area", 3000),
                     truck_min_height_ratio=dc.get("truck_min_height_ratio", 0.070),
+                    bus_min_area=dc.get("bus_min_area"),
+                    bus_min_height_ratio=dc.get("bus_min_height_ratio"),
+                    bus_demote_conf=dc.get("bus_demote_conf", 0.70),
                     perspective_scaling=dc.get("perspective_scaling", True),
                     y_ref_far=dc.get("y_ref_far"),
                     y_ref_mid=dc.get("y_ref_mid"),
@@ -158,6 +165,36 @@ _COUNTER_MOTION_KEYS = (
 )
 
 
+def _apply_counter_bus_overrides(
+    counter,
+    *,
+    bus_min_area=None,
+    bus_min_height_ratio=None,
+    bus_promote_max_aspect=None,
+    bus_truck_flip_frames=None,
+) -> None:
+    lock = getattr(counter, "_zone_lock", None)
+
+    def _assign():
+        if hasattr(counter, "bus_min_area"):
+            counter.bus_min_area = None if bus_min_area is None else float(bus_min_area)
+        if hasattr(counter, "bus_min_height_ratio"):
+            counter.bus_min_height_ratio = (
+                None if bus_min_height_ratio is None
+                else max(0.0, float(bus_min_height_ratio))
+            )
+        if bus_promote_max_aspect is not None and hasattr(counter, "bus_promote_max_aspect"):
+            counter.bus_promote_max_aspect = float(bus_promote_max_aspect)
+        if bus_truck_flip_frames is not None and hasattr(counter, "bus_truck_flip_frames"):
+            counter.bus_truck_flip_frames = max(1, int(bus_truck_flip_frames))
+
+    if lock is not None:
+        with lock:
+            _assign()
+    else:
+        _assign()
+
+
 def _extract_counter_motion_kwargs(counter_cfg: dict) -> dict:
     # Forward only present keys so overtake_max_dist_px keeps update_thresholds's ... sentinel when omitted.
     return {k: counter_cfg[k] for k in _COUNTER_MOTION_KEYS if k in counter_cfg}
@@ -177,7 +214,7 @@ def _build_pipeline(cfg, zones, source, debug):
                              backoff_min=sc.get("backoff_sec", 2.0),
                              gap_thresh_sec=sc.get("gap_thresh_sec", 0.5))
     counter = ZoneCounter(zones,
-                          class_labels={2: "mobil", 3: "motor", 5: "truk/bus", 7: "truk/bus"},
+                          class_labels=COUNTER_LABELS,
                           tracker_config=dc.get("tracker_config"),
                           dedup_cooldown_sec=counter_cfg.get("dedup_cooldown_sec", 4.0),
                           dedup_radius_px=counter_cfg.get("dedup_radius_px", 10),
@@ -203,6 +240,12 @@ def _build_pipeline(cfg, zones, source, debug):
                           truck_min_height_ratio=counter_cfg.get(
                               "truck_min_height_ratio", dc.get("truck_min_height_ratio", 0.070)
                           ),
+                          bus_min_area=counter_cfg.get("bus_min_area", dc.get("bus_min_area")),
+                          bus_min_height_ratio=counter_cfg.get(
+                              "bus_min_height_ratio", dc.get("bus_min_height_ratio")
+                          ),
+                          bus_promote_max_aspect=counter_cfg.get("bus_promote_max_aspect", 3.0),
+                          bus_truck_flip_frames=counter_cfg.get("bus_truck_flip_frames", 4),
                           scale_far=dc.get("scale_far", 0.42),
                           scale_near=dc.get("scale_near", 1.95),
                           y_ref_far=dc.get("y_ref_far"),
@@ -416,6 +459,15 @@ class ConfigHotReloader:
                 self.det.truck_min_area = float(dc["truck_min_area"])
             if "truck_min_height_ratio" in dc:
                 self.det.truck_min_height_ratio = max(0.0, float(dc["truck_min_height_ratio"]))
+            if "bus_min_area" in dc:
+                self.det.bus_min_area = None if dc["bus_min_area"] is None else float(dc["bus_min_area"])
+            if "bus_min_height_ratio" in dc:
+                self.det.bus_min_height_ratio = (
+                    None if dc["bus_min_height_ratio"] is None
+                    else max(0.0, float(dc["bus_min_height_ratio"]))
+                )
+            if "bus_demote_conf" in dc and dc["bus_demote_conf"] is not None:
+                self.det.bus_demote_conf = float(dc["bus_demote_conf"])
             if "scale_far" in dc:
                 self.det.scale_far = float(dc["scale_far"])
             if "scale_near" in dc:
@@ -450,6 +502,7 @@ class ConfigHotReloader:
 
         if det_overrides is not None:
             for key in ("car_min_area", "truck_min_area", "truck_min_height_ratio",
+                        "bus_min_area", "bus_min_height_ratio", "bus_demote_conf",
                         "scale_far", "scale_near",
                         "perspective_scaling", "y_ref_far", "y_ref_mid", "y_ref_near"):
                 if key in node_cfg and node_cfg[key] is not None:
@@ -463,13 +516,20 @@ class ConfigHotReloader:
         merged_cc = {**cc}
         for key in ("min_displacement_px", "allowed_directions", "flow_max_angle_deg",
                     "ghost_ttl_frames", "ghost_radius_px", "truck_confirm_frames",
-                    "truck_min_height_ratio", "min_track_frames", *_COUNTER_MOTION_KEYS):
+                    "truck_min_height_ratio", "bus_min_area", "bus_min_height_ratio",
+                    "bus_promote_max_aspect", "bus_truck_flip_frames",
+                    "min_track_frames", *_COUNTER_MOTION_KEYS):
             if key in node_cfg:
                 merged_cc[key] = node_cfg[key]
 
         effective_truck = node_cfg.get("truck_min_area", dc.get("truck_min_area"))
         effective_car = node_cfg.get("car_min_area", dc.get("car_min_area"))
         effective_h_ratio = node_cfg.get("truck_min_height_ratio", dc.get("truck_min_height_ratio"))
+        effective_bus_area = node_cfg.get("bus_min_area", merged_cc.get("bus_min_area", dc.get("bus_min_area")))
+        effective_bus_h_ratio = node_cfg.get(
+            "bus_min_height_ratio",
+            merged_cc.get("bus_min_height_ratio", dc.get("bus_min_height_ratio")),
+        )
         effective_scale_far = node_cfg.get("scale_far", dc.get("scale_far"))
         effective_scale_near = node_cfg.get("scale_near", dc.get("scale_near"))
 
@@ -488,6 +548,13 @@ class ConfigHotReloader:
                     scale_near=effective_scale_near,
                     min_track_frames=merged_cc.get("min_track_frames"),
                     **_extract_counter_motion_kwargs(merged_cc),
+                )
+                _apply_counter_bus_overrides(
+                    counter,
+                    bus_min_area=effective_bus_area,
+                    bus_min_height_ratio=effective_bus_h_ratio,
+                    bus_promote_max_aspect=merged_cc.get("bus_promote_max_aspect"),
+                    bus_truck_flip_frames=merged_cc.get("bus_truck_flip_frames"),
                 )
             except ValueError as e:
                 log.warning("hot-reload rejected counter config for %s (%s)", node_id, e)
@@ -852,6 +919,7 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
                 seed_node_data(node_id, {
                     "motor": 0,
                     "mobil": 0,
+                    "bus": 0,
                     "truk": 0,
                     "by_direction": {},
                     "hourly_counts": {},
@@ -1067,7 +1135,8 @@ def _ai_worker(node_id, bus, streamer, det, counter, renderer, gpu_lock,
             update_node_data(node_id, {
                 "motor": totals.get("motor", 0),
                 "mobil": totals.get("mobil", 0),
-                "truk": totals.get("truk/bus", 0),
+                "bus": totals.get("bus", 0),
+                "truk": totals.get("truk", totals.get("truk/bus", 0)),
                 "by_direction": counter.get_counts_by_direction(),
                 "occupancy": current_occupancy,
                 "fps": counter.n_frames / max(time.monotonic() - t_start, 1e-6),
@@ -1487,6 +1556,7 @@ def run_multi(cfg, nodes, duration=None, debug=False,
         det_over = {
             k: (bool(n[k]) if k == "perspective_scaling" else float(n[k]))
             for k in ("truck_min_area", "car_min_area", "truck_min_height_ratio",
+                      "bus_min_area", "bus_min_height_ratio", "bus_demote_conf",
                       "perspective_scaling", "y_ref_far", "y_ref_mid", "y_ref_near",
                       "scale_far", "scale_near")
             if k in n and n[k] is not None
@@ -1494,6 +1564,8 @@ def run_multi(cfg, nodes, duration=None, debug=False,
         counter_keys = set(cfg.get("counter", {})) | {
             "max_stale_frames", "allowed_directions", "flow_max_angle_deg",
             "truck_min_area", "truck_confirm_frames", "truck_min_height_ratio",
+            "bus_min_area", "bus_min_height_ratio",
+            "bus_promote_max_aspect", "bus_truck_flip_frames",
             "min_track_frames", *_COUNTER_MOTION_KEYS,
         }
         counter_cfg = {**cfg.get("counter", {}),
@@ -1604,6 +1676,15 @@ def run_multi(cfg, nodes, duration=None, debug=False,
             scale_near=det_over.get("scale_near"),
             min_track_frames=counter_cfg.get("min_track_frames"),
             **_extract_counter_motion_kwargs(counter_cfg),
+        )
+        _apply_counter_bus_overrides(
+            entry["counter"],
+            bus_min_area=counter_cfg.get("bus_min_area", det_over.get("bus_min_area")),
+            bus_min_height_ratio=counter_cfg.get(
+                "bus_min_height_ratio", det_over.get("bus_min_height_ratio")
+            ),
+            bus_promote_max_aspect=counter_cfg.get("bus_promote_max_aspect"),
+            bus_truck_flip_frames=counter_cfg.get("bus_truck_flip_frames"),
         )
         if entry["renderer"] is not None:
             if "car_min_area" in det_over:

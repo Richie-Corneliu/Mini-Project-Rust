@@ -198,7 +198,7 @@ def load_node_registry(path=None):
 
 
 def _blank_state():
-    return {"motor": 0, "mobil": 0, "truk": 0, "by_direction": {}, "occupancy": 0,
+    return {"motor": 0, "mobil": 0, "bus": 0, "truk": 0, "by_direction": {}, "occupancy": 0,
             "status": "LANCAR", "fps": 0.0, "last_seen": 0.0,
             "start_time": 0.0, "peak_occupancy": 0, "hourly_counts": {},
             "slot_counts": {}, "session_starts": [], "reconnecting": False}
@@ -243,19 +243,21 @@ def _clean_by_direction(raw):
         out[name] = {
             "motor": max(0, int(bucket.get("motor", 0))),
             "mobil": max(0, int(bucket.get("mobil", 0))),
+            "bus": max(0, int(bucket.get("bus", 0))),
             "truk": max(0, int(bucket.get("truk", bucket.get("truk/bus", 0)))),
         }
     return out
 
 
 def _clean_buckets(raw, include_by_direction: bool = False):
-    """Normalize hour or 15m slot buckets to {key: {motor, mobil, truk, total}}."""
+    """Normalize hour or 15m slot buckets to {key: {motor, mobil, bus, truk, total}}."""
     out = {}
     for key, bucket in (raw or {}).items():
         if isinstance(bucket, dict):
             b = {
                 "motor": int(bucket.get("motor", 0)),
                 "mobil": int(bucket.get("mobil", 0)),
+                "bus": int(bucket.get("bus", 0)),
                 "truk": int(bucket.get("truk", bucket.get("truk/bus", 0))),
             }
             b["total"] = max(int(bucket.get("total") or 0), sum(b.values()))
@@ -264,7 +266,7 @@ def _clean_buckets(raw, include_by_direction: bool = False):
                 if bd:
                     b["by_direction"] = bd
         else:
-            b = {"motor": 0, "mobil": 0, "truk": 0, "total": int(bucket or 0)}
+            b = {"motor": 0, "mobil": 0, "bus": 0, "truk": 0, "total": int(bucket or 0)}
         out[str(key)] = b
     return out
 
@@ -278,11 +280,12 @@ def _clean_slots(raw):
 
 
 def update_node_data(node_id: str, data: dict):
-    """Dipanggil worker AI tiap frame. data: motor/mobil/truk/occupancy/fps."""
+    """Dipanggil worker AI tiap frame. data: motor/mobil/bus/truk/occupancy/fps."""
     with _lock:
         st = nodes_state.setdefault(node_id, _blank_state())
         st["motor"] = int(data.get("motor", 0))
         st["mobil"] = int(data.get("mobil", 0))
+        st["bus"] = int(data.get("bus", 0))
         st["truk"] = int(data.get("truk", 0))
         if "by_direction" in data:
             st["by_direction"] = _clean_by_direction(data.get("by_direction"))
@@ -457,7 +460,7 @@ def _public_state(node_id, reg, st, now):
     online = enabled and last_seen > 0 and (now - last_seen) <= STALE_SEC
     stream_status, stale_seconds = stream_health(st, now)
     slots = copy.deepcopy(st.get("slot_counts") or {})
-    total = int(st["motor"]) + int(st["mobil"]) + int(st["truk"])
+    total = int(st["motor"]) + int(st["mobil"]) + int(st.get("bus", 0)) + int(st["truk"])
     avg_per_hour, avg_basis_label = _compute_avg_per_hour(
         total, slots, float(st.get("start_time") or 0.0), is_historical=False
     )
@@ -473,6 +476,7 @@ def _public_state(node_id, reg, st, now):
         "enabled": enabled,
         "motor": st["motor"],
         "mobil": st["mobil"],
+        "bus": int(st.get("bus", 0)),
         "truk": st["truk"],
         "by_direction": {d: dict(b) for d, b in (st.get("by_direction") or {}).items()},
         "zones": zones,
@@ -509,6 +513,7 @@ def _historical_public_state(node_id: str, reg: dict, raw_node: dict) -> dict:
         "stale_seconds": None,
         "motor": counts["motor"],
         "mobil": counts["mobil"],
+        "bus": counts["bus"],
         "truk": counts["truk"],
         "by_direction": {d: dict(b) for d, b in (norm.get("by_direction") or {}).items()},
         "zones": zones,
@@ -573,6 +578,9 @@ def _public_node_config(node: dict) -> dict:
         "lng": node.get("lng"),
         "source": redacted,
         "truck_min_area": node.get("truck_min_area"),
+        "car_min_area": node.get("car_min_area"),
+        "bus_min_area": node.get("bus_min_area"),
+        "bus_min_height_ratio": node.get("bus_min_height_ratio"),
         "scale_far": node.get("scale_far"),
         "scale_near": node.get("scale_near"),
         "truck_min_height_ratio": node.get("truck_min_height_ratio"),
@@ -729,7 +737,7 @@ def get_history_dates():
     dates = set(get_stats_store().recorded_dates())
     with _lock:
         has_live = any(
-            (st["motor"] + st["mobil"] + st["truk"] > 0)
+            (st["motor"] + st["mobil"] + int(st.get("bus", 0)) + st["truk"] > 0)
             or bool(st.get("slot_counts"))
             or bool(st.get("hourly_counts"))
             for st in nodes_state.values()
@@ -1022,6 +1030,7 @@ def _node_doc_to_export_state(raw_node: dict) -> dict:
     return {
         "motor": norm["counts"]["motor"],
         "mobil": norm["counts"]["mobil"],
+        "bus": norm["counts"]["bus"],
         "truk": norm["counts"]["truk"],
         "slot_counts": _clean_slots(norm["slot_counts"]),
         "session_starts": list(norm["session_starts"]),
@@ -1036,6 +1045,7 @@ def _resolve_export_state(node_id: str, target_date: str, reg_map: dict) -> dict
                 return {
                     "motor": int(raw.get("motor", 0)),
                     "mobil": int(raw.get("mobil", 0)),
+                    "bus": int(raw.get("bus", 0)),
                     "truk": int(raw.get("truk", 0)),
                     "slot_counts": copy.deepcopy(raw.get("slot_counts") or {}),
                     "session_starts": list(raw.get("session_starts") or []),
@@ -1091,53 +1101,60 @@ def export_node_csv(node_id: str, date: Optional[str] = Query(default=None)):
     buf = io.StringIO()
     buf.write("\ufeff")
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(["Interval Waktu", "Arah", "Motor", "Mobil", "Truk/Bus", "Total"])
+    writer.writerow(["Interval Waktu", "Arah", "Motor", "Mobil", "Bus", "Truk", "Total"])
 
     slots = st.get("slot_counts") or {}
     starts = st.get("session_starts") or []
-    slot_m = slot_b = slot_t = slot_tot = 0
+    slot_m = slot_c = slot_bus = slot_t = slot_tot = 0
     for skey in all_slot_keys():
         interval_str = format_slot_interval(skey, starts)
         bucket = slots.get(skey, {})
         motor = int(bucket.get("motor", 0))
         mobil = int(bucket.get("mobil", 0))
-        truk = int(bucket.get("truk", 0))
-        tot = max(int(bucket.get("total", 0)), motor + mobil + truk)
+        bus = int(bucket.get("bus", 0))
+        truk = int(bucket.get("truk", bucket.get("truk/bus", 0)))
+        tot = max(int(bucket.get("total", 0)), motor + mobil + bus + truk)
         by_dir = bucket.get("by_direction")
         if isinstance(by_dir, dict) and by_dir:
             ordered_dirs = [n for n in zone_order if n in by_dir] + [
                 k for k in by_dir if k not in zone_order
             ]
-            dir_m = dir_b = dir_t = 0
+            dir_m = dir_c = dir_bus = dir_t = 0
             for dname in ordered_dirs:
                 db = by_dir[dname]
                 dm = int(db.get("motor", 0))
-                db_car = int(db.get("mobil", 0))
-                dt = int(db.get("truk", 0))
-                dtot = dm + db_car + dt
+                dc = int(db.get("mobil", 0))
+                dbus = int(db.get("bus", 0))
+                dt = int(db.get("truk", db.get("truk/bus", 0)))
+                dtot = dm + dc + dbus + dt
                 dir_m += dm
-                dir_b += db_car
+                dir_c += dc
+                dir_bus += dbus
                 dir_t += dt
-                writer.writerow([interval_str, dname, dm, db_car, dt, dtot])
+                writer.writerow([interval_str, dname, dm, dc, dbus, dt, dtot])
             sm = max(motor, dir_m)
-            sb_car = max(mobil, dir_b)
+            sc = max(mobil, dir_c)
+            sbus = max(bus, dir_bus)
             st_trk = max(truk, dir_t)
             slot_m += sm
-            slot_b += sb_car
+            slot_c += sc
+            slot_bus += sbus
             slot_t += st_trk
-            slot_tot += max(tot, sm + sb_car + st_trk)
+            slot_tot += max(tot, sm + sc + sbus + st_trk)
         else:
             slot_m += motor
-            slot_b += mobil
+            slot_c += mobil
+            slot_bus += bus
             slot_t += truk
             slot_tot += tot
-            writer.writerow([interval_str, "Semua", motor, mobil, truk, tot])
+            writer.writerow([interval_str, "Semua", motor, mobil, bus, truk, tot])
 
     tm = max(slot_m, int(st.get("motor", 0))) if slots else int(st.get("motor", 0))
-    tb = max(slot_b, int(st.get("mobil", 0))) if slots else int(st.get("mobil", 0))
+    tc = max(slot_c, int(st.get("mobil", 0))) if slots else int(st.get("mobil", 0))
+    tbus = max(slot_bus, int(st.get("bus", 0))) if slots else int(st.get("bus", 0))
     tt = max(slot_t, int(st.get("truk", 0))) if slots else int(st.get("truk", 0))
-    grand = max(slot_tot, tm + tb + tt)
-    writer.writerow(["TOTAL", "Semua", tm, tb, tt, grand])
+    grand = max(slot_tot, tm + tc + tbus + tt)
+    writer.writerow(["TOTAL", "Semua", tm, tc, tbus, tt, grand])
 
     node_nama = reg_node.get("nama")
     safe_name = _sanitize_csv_name(node_nama, node_id)

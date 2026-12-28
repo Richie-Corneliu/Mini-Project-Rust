@@ -36,7 +36,7 @@ def _zone_counter():
     zone = sv.PolygonZone(
         polygon=np.array([[0, 0], [200, 0], [200, 200], [0, 200]]))
     return ZoneCounter([zone], class_labels={2: "mobil", 3: "motor",
-                                             5: "truk/bus", 7: "truk/bus"},
+                                             5: "bus", 7: "truk"},
                        min_displacement_px=0, dedup_radius_px=0, min_track_frames=1)
 
 
@@ -51,14 +51,14 @@ def _dets(xyxy, cls, tid):
 def test_save_and_load_same_day(tmp_path):
     path = tmp_path / "daily_stats.json"
     store = StatsStore(path, save_interval_sec=3600, min_persist_uptime_seconds=0.0)
-    counts = {"motor": 4, "mobil": 2, "truk/bus": 1}
-    hourly = {"08": {"motor": 4, "mobil": 2, "truk": 1}}
-    store.record("node_01", _FakeCounter(counts, 7), hourly)
+    counts = {"motor": 4, "mobil": 2, "bus": 1, "truk": 1}
+    hourly = {"08": {"motor": 4, "mobil": 2, "bus": 1, "truk": 1}}
+    store.record("node_01", _FakeCounter(counts, 8), hourly)
     assert store.maybe_save(force=True)
 
     # unchanged state is not marked dirty; a change inside the interval waits
-    assert store.record("node_01", _FakeCounter(counts, 7), hourly) is False
-    store.record("node_01", _FakeCounter(counts, 8), hourly)
+    assert store.record("node_01", _FakeCounter(counts, 8), hourly) is False
+    store.record("node_01", _FakeCounter(counts, 9), hourly)
     assert store.maybe_save() is False
     store.save()
 
@@ -67,8 +67,8 @@ def test_save_and_load_same_day(tmp_path):
     assert state["date"] == today_wib()
     assert state["updated_at"].endswith("+07:00")
     node = restored.node("node_01")
-    assert node["total"] == 8
-    assert node["counts"] == {"motor": 4, "mobil": 2, "truk": 1}
+    assert node["total"] == 9
+    assert node["counts"] == {"motor": 4, "mobil": 2, "bus": 1, "truk": 1}
     assert node["hourly_counts"] == hourly
     assert not (tmp_path / "daily_stats.json.tmp").exists()
 
@@ -142,8 +142,8 @@ def test_restored_counts_continue_and_reattribute(tmp_path):
     path = tmp_path / "daily_stats.json"
     store = StatsStore(path, min_persist_uptime_seconds=0.0)
     store.record("node_01",
-                 _FakeCounter({"motor": 5, "mobil": 3, "truk/bus": 1}, 9),
-                 {"07": {"motor": 5, "mobil": 3, "truk": 1}})
+                 _FakeCounter({"motor": 5, "mobil": 3, "bus": 0, "truk": 1}, 9),
+                 {"07": {"motor": 5, "mobil": 3, "bus": 0, "truk": 1}})
     store.save()
 
     restored = StatsStore(path)
@@ -152,7 +152,7 @@ def test_restored_counts_continue_and_reattribute(tmp_path):
     seed_counter(counter, restored.node("node_01"))
     assert counter.total == 9
     assert (counter.total_by_class["motor"], counter.total_by_class["mobil"],
-            counter.total_by_class["truk/bus"]) == (5, 3, 1)
+            counter.total_by_class["bus"], counter.total_by_class["truk"]) == (5, 3, 0, 1)
 
     # new detections keep incrementing from the restored baseline
     counters_before = dict(restored.node("node_01")["counts"])
@@ -166,8 +166,8 @@ def test_restored_counts_continue_and_reattribute(tmp_path):
     re = counter._reattribute(0, 42, 5, 0.9, 100.0, 100.0, 0.0)
     assert re["reattributed_from"] == "mobil" and counter.total == 10
     fold_hourly_counts(hourly, [re], hour="08")
-    assert hourly["08"] == {"motor": 0, "mobil": 0, "truk": 1}
-    assert hourly["07"] == {"motor": 5, "mobil": 3, "truk": 1}
+    assert hourly["08"] == {"motor": 0, "mobil": 0, "bus": 1, "truk": 0}
+    assert hourly["07"] == {"motor": 5, "mobil": 3, "bus": 0, "truk": 1}
 
     store.record("node_01", counter, hourly)
     store.save()
@@ -175,7 +175,7 @@ def test_restored_counts_continue_and_reattribute(tmp_path):
     reread.load()
     node = reread.node("node_01")
     assert node["total"] == 10
-    assert node["counts"] == {"motor": 5, "mobil": 3, "truk": 2}
+    assert node["counts"] == {"motor": 5, "mobil": 3, "bus": 1, "truk": 1}
     assert node["hourly_counts"]["08"] == hourly["08"]
 
 
@@ -186,20 +186,21 @@ def test_api_state_seeded_before_first_frame(tmp_path):
     path = tmp_path / "daily_stats.json"
     store = StatsStore(path, min_persist_uptime_seconds=0.0)
     store.record("node_seed_test",
-                 _FakeCounter({"motor": 4, "mobil": 2, "truk/bus": 1}, 7),
-                 {"08": {"motor": 4, "mobil": 2, "truk": 1}})
+                 _FakeCounter({"motor": 4, "mobil": 2, "bus": 1, "truk": 1}, 8),
+                 {"08": {"motor": 4, "mobil": 2, "bus": 1, "truk": 1}})
     store.save()
     restored = StatsStore(path)
     restored.load()
     node = restored.node("node_seed_test")
     seed_node_data("node_seed_test", {
         "motor": node["counts"]["motor"], "mobil": node["counts"]["mobil"],
-        "truk": node["counts"]["truk"], "hourly_counts": node["hourly_counts"]})
+        "bus": node["counts"]["bus"], "truk": node["counts"]["truk"],
+        "hourly_counts": node["hourly_counts"]})
 
     st = nodes_state["node_seed_test"]
-    assert (st["motor"], st["mobil"], st["truk"]) == (4, 2, 1)
-    assert st["hourly_counts"]["08"] == {"motor": 4, "mobil": 2, "truk": 1,
-                                         "total": 7}
+    assert (st["motor"], st["mobil"], st["bus"], st["truk"]) == (4, 2, 1, 1)
+    assert st["hourly_counts"]["08"] == {"motor": 4, "mobil": 2, "bus": 1, "truk": 1,
+                                         "total": 8}
     assert st["last_seen"] == 0.0   # offline until the worker reports
 
 
@@ -232,13 +233,13 @@ def test_min_persist_uptime_gate_preserves_baseline_until_threshold(tmp_path, mo
         "13": {"motor": 3, "mobil": 2, "truk": 0},
     }
     store.record("node_01",
-                 _FakeCounter({"motor": 23, "mobil": 10, "truk/bus": 2}, 35),
+                 _FakeCounter({"motor": 23, "mobil": 10, "truk": 2}, 35),
                  session_hourly)
 
     # In-memory state (get_all) reflects real-time counts immediately
     mem = store.get_all()["nodes"]["node_01"]
     assert mem["total"] == 35
-    assert mem["hourly_counts"]["13"] == {"motor": 3, "mobil": 2, "truk": 0}
+    assert mem["hourly_counts"]["13"] == {"motor": 3, "mobil": 2, "bus": 0, "truk": 0}
 
     # Periodic maybe_save() and early shutdown save() before 1800s do NOT overwrite disk
     assert store.maybe_save() is False
@@ -252,7 +253,7 @@ def test_min_persist_uptime_gate_preserves_baseline_until_threshold(tmp_path, mo
     assert store.maybe_save() is True
     on_disk_late = json.loads(path.read_text(encoding="utf-8"))["nodes"]["node_01"]
     assert on_disk_late["total"] == 35
-    assert on_disk_late["hourly_counts"]["13"] == {"motor": 3, "mobil": 2, "truk": 0}
+    assert on_disk_late["hourly_counts"]["13"] == {"motor": 3, "mobil": 2, "bus": 0, "truk": 0}
 
 
 def test_prune_hourly_below_and_clear(tmp_path):
@@ -261,11 +262,11 @@ def test_prune_hourly_below_and_clear(tmp_path):
     path = tmp_path / "daily_stats.json"
     store = StatsStore(path, min_persist_uptime_seconds=0.0)
     hourly = {
-        "08": {"motor": 20, "mobil": 10, "truk": 5},   # 35 >= 20 -> keep
-        "13": {"motor": 3, "mobil": 2, "truk": 0},     # 5 < 20 -> prune
+        "08": {"motor": 20, "mobil": 10, "bus": 2, "truk": 3},   # 35 >= 20 -> keep
+        "13": {"motor": 3, "mobil": 2, "bus": 0, "truk": 0},     # 5 < 20 -> prune
     }
     store.record("node_01",
-                 _FakeCounter({"motor": 23, "mobil": 12, "truk/bus": 5}, 40),
+                 _FakeCounter({"motor": 23, "mobil": 12, "bus": 2, "truk": 3}, 40),
                  hourly)
     store.save(force=True)
 
@@ -277,8 +278,8 @@ def test_prune_hourly_below_and_clear(tmp_path):
     reread.load()
     node = reread.node("node_01")
     assert "13" not in node["hourly_counts"]
-    assert node["hourly_counts"] == {"08": {"motor": 20, "mobil": 10, "truk": 5}}
-    assert node["counts"] == {"motor": 20, "mobil": 10, "truk": 5}
+    assert node["hourly_counts"] == {"08": {"motor": 20, "mobil": 10, "bus": 2, "truk": 3}}
+    assert node["counts"] == {"motor": 20, "mobil": 10, "bus": 2, "truk": 3}
     assert node["total"] == 35
 
     reread.clear(save_to_disk=True)
@@ -510,12 +511,12 @@ def test_default_900s_uptime_gate_and_15min_slots_and_dates(tmp_path):
         [{"class_name": "truk/bus", "reattributed_from": "mobil"}],
         slot="10:00",
     )
-    assert slots["10:00"] == {"motor": 1, "mobil": 0, "truk": 1, "total": 2}
-    assert hourly["10"] == {"motor": 1, "mobil": 0, "truk": 1}
+    assert slots["10:00"] == {"motor": 1, "mobil": 0, "bus": 0, "truk": 1, "total": 2}
+    assert hourly["10"] == {"motor": 1, "mobil": 0, "bus": 0, "truk": 1}
 
     store.record(
         "node_01",
-        _FakeCounter({"motor": 1, "mobil": 0, "truk/bus": 1}, 2),
+        _FakeCounter({"motor": 1, "mobil": 0, "bus": 0, "truk": 1}, 2),
         hourly,
         slot_counts=slots,
         session_starts=["10:10"],
@@ -525,7 +526,7 @@ def test_default_900s_uptime_gate_and_15min_slots_and_dates(tmp_path):
     reloaded = StatsStore(path)
     reloaded.load()
     today_node = reloaded.node("node_01")
-    assert today_node["slot_counts"]["10:00"] == {"motor": 1, "mobil": 0, "truk": 1, "total": 2}
+    assert today_node["slot_counts"]["10:00"] == {"motor": 1, "mobil": 0, "bus": 0, "truk": 1, "total": 2}
     assert today_node["session_starts"] == ["10:10"]
 
     dates = reloaded.recorded_dates()
@@ -607,3 +608,45 @@ def test_offline_worker_midnight_rollover_zero_seeds_api_state(tmp_path, monkeyp
         stop.set()
         th.join(timeout=2.0)
         nodes_state.pop(nid, None)
+
+
+def test_stats_store_legacy_archive_defaults_bus_zero(tmp_path):
+    """Legacy JSON without 'bus' and with 'truk/bus' loads with bus=0 and preserves truk & total."""
+    path = tmp_path / "daily_stats.json"
+    path.write_text(json.dumps({
+        "date": today_wib(),
+        "updated_at": "2026-12-28T08:00:00+07:00",
+        "nodes": {
+            "legacy_truk": {
+                "total": 10,
+                "counts": {"motor": 6, "mobil": 3, "truk": 1},
+                "by_direction": {"Utama": {"motor": 6, "mobil": 3, "truk": 1}},
+                "hourly_counts": {"08": {"motor": 6, "mobil": 3, "truk": 1}},
+                "slot_counts": {"08:00": {"motor": 6, "mobil": 3, "truk": 1, "total": 10}},
+            },
+            "legacy_truk_bus": {
+                "total": 15,
+                "counts": {"motor": 9, "mobil": 4, "truk/bus": 2},
+                "by_direction": {"Utama": {"motor": 9, "mobil": 4, "truk/bus": 2}},
+                "hourly_counts": {"09": {"motor": 9, "mobil": 4, "truk/bus": 2}},
+                "slot_counts": {"09:00": {"motor": 9, "mobil": 4, "truk/bus": 2, "total": 15}},
+            },
+        },
+    }), encoding="utf-8")
+
+    store = StatsStore(path)
+    store.load()
+
+    n1 = store.node("legacy_truk")
+    assert n1["total"] == 10
+    assert n1["counts"] == {"motor": 6, "mobil": 3, "bus": 0, "truk": 1}
+    assert n1["by_direction"]["Utama"] == {"motor": 6, "mobil": 3, "bus": 0, "truk": 1}
+    assert n1["hourly_counts"]["08"] == {"motor": 6, "mobil": 3, "bus": 0, "truk": 1}
+    assert n1["slot_counts"]["08:00"] == {"motor": 6, "mobil": 3, "bus": 0, "truk": 1, "total": 10}
+
+    n2 = store.node("legacy_truk_bus")
+    assert n2["total"] == 15
+    assert n2["counts"] == {"motor": 9, "mobil": 4, "bus": 0, "truk": 2}
+    assert n2["by_direction"]["Utama"] == {"motor": 9, "mobil": 4, "bus": 0, "truk": 2}
+    assert n2["hourly_counts"]["09"] == {"motor": 9, "mobil": 4, "bus": 0, "truk": 2}
+    assert n2["slot_counts"]["09:00"] == {"motor": 9, "mobil": 4, "bus": 0, "truk": 2, "total": 15}

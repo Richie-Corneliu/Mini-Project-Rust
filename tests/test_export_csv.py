@@ -10,12 +10,12 @@ from src.utils.stats_store import StatsStore, today_wib
 
 client = TestClient(app)
 
-HOURLY = {"08": {"motor": 4, "mobil": 2, "truk": 1, "total": 7},
-          "09": {"motor": 1, "mobil": 0, "truk": 0, "total": 1}}
+HOURLY = {"08": {"motor": 4, "mobil": 2, "bus": 1, "truk": 1, "total": 8},
+          "09": {"motor": 1, "mobil": 0, "bus": 0, "truk": 0, "total": 1}}
 SLOTS = {
-    "08:00": {"motor": 3, "mobil": 1, "truk": 1, "total": 5},
-    "08:15": {"motor": 1, "mobil": 1, "truk": 0, "total": 2},
-    "09:30": {"motor": 1, "mobil": 0, "truk": 0, "total": 1},
+    "08:00": {"motor": 3, "mobil": 1, "bus": 1, "truk": 1, "total": 6},
+    "08:15": {"motor": 1, "mobil": 1, "bus": 0, "truk": 0, "total": 2},
+    "09:30": {"motor": 1, "mobil": 0, "bus": 0, "truk": 0, "total": 1},
 }
 
 
@@ -25,7 +25,7 @@ def _rows(text):
 
 def test_export_csv_headers_and_rows():
     seed_node_data("csv_node", {
-        "motor": 5, "mobil": 2, "truk": 1,
+        "motor": 5, "mobil": 2, "bus": 1, "truk": 1,
         "hourly_counts": HOURLY,
         "slot_counts": SLOTS,
         "session_starts": ["08:07"],
@@ -41,19 +41,19 @@ def test_export_csv_headers_and_rows():
         assert resp.content.startswith(b"\xef\xbb\xbf")
 
         rows = _rows(resp.text)
-        assert rows[0] == ["Interval Waktu", "Arah", "Motor", "Mobil", "Truk/Bus", "Total"]
+        assert rows[0] == ["Interval Waktu", "Arah", "Motor", "Mobil", "Bus", "Truk", "Total"]
         assert len(rows) == 98  # header + 96 slots (15m) + TOTAL
 
         slot_rows = rows[1:97]
-        assert slot_rows[0] == ["00:00 - 00:15", "Semua", "0", "0", "0", "0"]
-        assert slot_rows[95] == ["23:45 - 00:00", "Semua", "0", "0", "0", "0"]
+        assert slot_rows[0] == ["00:00 - 00:15", "Semua", "0", "0", "0", "0", "0"]
+        assert slot_rows[95] == ["23:45 - 00:00", "Semua", "0", "0", "0", "0", "0"]
 
         by_label = {r[0]: r[1:] for r in slot_rows}
-        assert by_label["08:07 (system start) - 08:15"] == ["Semua", "3", "1", "1", "5"]
-        assert by_label["08:15 - 08:30"] == ["Semua", "1", "1", "0", "2"]
-        assert by_label["09:30 - 09:45"] == ["Semua", "1", "0", "0", "1"]
+        assert by_label["08:07 (system start) - 08:15"] == ["Semua", "3", "1", "1", "1", "6"]
+        assert by_label["08:15 - 08:30"] == ["Semua", "1", "1", "0", "0", "2"]
+        assert by_label["09:30 - 09:45"] == ["Semua", "1", "0", "0", "0", "1"]
 
-        assert rows[97] == ["TOTAL", "Semua", "5", "2", "1", "8"]
+        assert rows[97] == ["TOTAL", "Semua", "5", "2", "1", "1", "9"]
 
 
 def test_export_csv_unknown_node_returns_404():
@@ -77,8 +77,8 @@ def test_export_csv_offline_registered_node_returns_zero_csv(monkeypatch):
     assert f"laporan_counting_Simpang_Offline_{dd}-{mm}-{yyyy}.csv" in resp.headers["content-disposition"]
     rows = _rows(resp.text)
     assert len(rows) == 98
-    assert rows[1] == ["00:00 - 00:15", "Semua", "0", "0", "0", "0"]
-    assert rows[97] == ["TOTAL", "Semua", "0", "0", "0", "0"]
+    assert rows[1] == ["00:00 - 00:15", "Semua", "0", "0", "0", "0", "0"]
+    assert rows[97] == ["TOTAL", "Semua", "0", "0", "0", "0", "0"]
 
 
 def test_export_csv_historical_date_query(tmp_path):
@@ -112,8 +112,8 @@ def test_export_csv_historical_date_query(tmp_path):
         rows = _rows(resp.text)
         assert len(rows) == 98
         by_label = {r[0]: r[1:] for r in rows[1:97]}
-        assert by_label["10:10 (system start) - 10:15"] == ["Semua", "4", "2", "1", "7"]
-        assert by_label["10:15 - 10:30"] == ["Semua", "3", "2", "0", "5"]
-        assert rows[97] == ["TOTAL", "Semua", "7", "4", "1", "12"]
+        assert by_label["10:10 (system start) - 10:15"] == ["Semua", "4", "2", "0", "1", "7"]
+        assert by_label["10:15 - 10:30"] == ["Semua", "3", "2", "0", "0", "5"]
+        assert rows[97] == ["TOTAL", "Semua", "7", "4", "0", "1", "12"]
     finally:
         register_stats_store(None)

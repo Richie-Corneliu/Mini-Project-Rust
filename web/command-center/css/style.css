@@ -23,6 +23,7 @@
   /* Vehicle class palette matches live CCTV bounding boxes (traffic light). */
   --motor: #22c55e;
   --mobil: #eab308;
+  --bus: #38bdf8;
   --truk: #ef4444;
   --accent: #38bdf8;
 
@@ -678,6 +679,7 @@ button:disabled, input:disabled, select:disabled {
 .class-seg[data-count="0"] { opacity: 0.22; }
 .class-seg.seg-motor { background: var(--motor); }
 .class-seg.seg-mobil { background: var(--mobil); }
+.class-seg.seg-bus   { background: var(--bus); }
 .class-seg.seg-truk  { background: var(--truk); }
 
 .class-split-key {
@@ -837,12 +839,14 @@ button:disabled, input:disabled, select:disabled {
 }
 .menu-class-bar .cb-motor { background: var(--motor); }
 .menu-class-bar .cb-mobil { background: var(--mobil); }
+.menu-class-bar .cb-bus   { background: var(--bus); }
 .menu-class-bar .cb-truk  { background: var(--truk); }
 
 .menu-breakdown {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   font-family: var(--font-mono);
   font-size: 0.72rem;
   font-variant-numeric: tabular-nums;
@@ -860,6 +864,7 @@ button:disabled, input:disabled, select:disabled {
 }
 .menu-breakdown .bd-motor { background: var(--motor); }
 .menu-breakdown .bd-mobil { background: var(--mobil); }
+.menu-breakdown .bd-bus   { background: var(--bus); }
 .menu-breakdown .bd-truk  { background: var(--truk); }
 
 .menu-empty {
@@ -1168,9 +1173,15 @@ button:disabled, input:disabled, select:disabled {
 }
 .metric-cell:last-of-type { border-right: none; }
 
-.metric-cell.mc-total { --mc: var(--accent); }
+.metric-cell.mc-total {
+  --mc: var(--accent);
+  grid-column: 1 / -1;
+  border-right: none;
+  border-bottom: 1px solid var(--border-soft);
+}
 .metric-cell.mc-motor { --mc: var(--motor); }
 .metric-cell.mc-mobil { --mc: var(--mobil); }
+.metric-cell.mc-bus   { --mc: var(--bus); }
 .metric-cell.mc-truk  { --mc: var(--truk); }
 
 .metric-label {
@@ -1541,7 +1552,7 @@ button:disabled, input:disabled, select:disabled {
   color: var(--ink-muted);
 }
 
-.dot-motor, .dot-mobil, .dot-truk {
+.dot-motor, .dot-mobil, .dot-bus, .dot-truk {
   display: inline-block;
   width: 8px;
   height: 8px;
@@ -1550,6 +1561,7 @@ button:disabled, input:disabled, select:disabled {
 }
 .dot-motor { background: var(--motor); }
 .dot-mobil { background: var(--mobil); }
+.dot-bus   { background: var(--bus); }
 .dot-truk  { background: var(--truk); }
 
 .chart-legend {
@@ -1646,6 +1658,7 @@ button:disabled, input:disabled, select:disabled {
 
 .seg-motor { background: var(--motor); }
 .seg-mobil { background: var(--mobil); }
+.seg-bus   { background: var(--bus); }
 .seg-truk  { background: var(--truk); }
 
 .chart-bar.is-peak .chart-stack {
@@ -1894,6 +1907,7 @@ button:disabled, input:disabled, select:disabled {
 }
 .slot-table tfoot .ft-motor { color: var(--motor); }
 .slot-table tfoot .ft-mobil { color: var(--mobil); }
+.slot-table tfoot .ft-bus   { color: var(--bus); }
 .slot-table tfoot .ft-truk  { color: #f87171; }
 .slot-table tfoot .ft-total { color: var(--accent); }
 
@@ -2149,7 +2163,7 @@ button:disabled, input:disabled, select:disabled {
 
 .hover-counts {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 6px;
 }
 
@@ -2163,6 +2177,7 @@ button:disabled, input:disabled, select:disabled {
 }
 .hover-count-cell.hc-motor { border-left-color: var(--motor); }
 .hover-count-cell.hc-mobil { border-left-color: var(--mobil); }
+.hover-count-cell.hc-bus   { border-left-color: var(--bus); }
 .hover-count-cell.hc-truk  { border-left-color: var(--truk); }
 .hover-count-cell span {
   font-size: 0.65rem;
@@ -3044,4 +3059,5 @@ button:disabled, input:disabled, select:disabled {
 }
 .dir-row-breakdown .bd-motor { background: var(--motor); }
 .dir-row-breakdown .bd-mobil { background: var(--mobil); }
+.dir-row-breakdown .bd-bus   { background: var(--bus); }
 .dir-row-breakdown .bd-truk  { background: var(--truk); }
