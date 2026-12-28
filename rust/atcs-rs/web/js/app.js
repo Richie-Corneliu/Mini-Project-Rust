@@ -66,6 +66,7 @@ const el = {
   totalSimpang: document.getElementById("total-simpang"),
   splitMotor: document.getElementById("class-split-motor"),
   splitMobil: document.getElementById("class-split-mobil"),
+  splitBus: document.getElementById("class-split-bus"),
   splitTruk: document.getElementById("class-split-truk"),
   menuList: document.getElementById("menu-list"),
 
@@ -76,6 +77,7 @@ const el = {
   hoverVideoEmpty: document.getElementById("hover-video-empty"),
   hoverMotor: document.getElementById("hover-motor"),
   hoverMobil: document.getElementById("hover-mobil"),
+  hoverBus: document.getElementById("hover-bus"),
   hoverTruk: document.getElementById("hover-truk"),
 
   mapPickBanner: document.getElementById("map-pick-banner"),
@@ -115,6 +117,7 @@ const el = {
   sumTotal: document.getElementById("sum-total"),
   countMotor: document.getElementById("count-motor"),
   countMobil: document.getElementById("count-mobil"),
+  countBus: document.getElementById("count-bus"),
   countTruk: document.getElementById("count-truk"),
   avgHour: document.getElementById("avg-hour"),
   avgBasis: document.getElementById("avg-basis"),
@@ -170,6 +173,9 @@ const el = {
   crudLng: document.getElementById("crud-lng"),
   crudTruckArea: document.getElementById("crud-truck-area"),
   crudHeightRatio: document.getElementById("crud-height-ratio"),
+  crudBusArea: document.getElementById("crud-bus-area"),
+  crudBusHeightRatio: document.getElementById("crud-bus-height-ratio"),
+  crudCarArea: document.getElementById("crud-car-area"),
   crudScaleFar: document.getElementById("crud-scale-far"),
   crudScaleNear: document.getElementById("crud-scale-near"),
   crudDirections: document.getElementById("crud-directions"),
@@ -328,7 +334,12 @@ function initMap() {
 }
 
 function nodeVolume(n) {
-  return (Number(n?.motor) || 0) + (Number(n?.mobil) || 0) + (Number(n?.truk) || 0);
+  return (
+    (Number(n?.motor) || 0) +
+    (Number(n?.mobil) || 0) +
+    (Number(n?.bus) || 0) +
+    (Number(n?.truk) || 0)
+  );
 }
 
 function nodeDisplayStatus(n) {
@@ -406,6 +417,7 @@ function showHoverPreview(nodeId, mouseEv) {
   el.hoverBadge.className = `status-pill st-${st}`;
   el.hoverMotor.textContent = fmtNum.format(n.motor || 0);
   el.hoverMobil.textContent = fmtNum.format(n.mobil || 0);
+  el.hoverBus.textContent = fmtNum.format(n.bus || 0);
   el.hoverTruk.textContent = fmtNum.format(n.truk || 0);
 
   if (hoverImgEl) {
@@ -459,6 +471,7 @@ function renderMapPanels() {
   let totalAll = 0;
   let totalMotor = 0;
   let totalMobil = 0;
+  let totalBus = 0;
   let totalTruk = 0;
   let liveCount = 0;
   let activeTotal = 0;
@@ -469,11 +482,13 @@ function renderMapPanels() {
   for (const [, n] of list) {
     const m = Number(n.motor) || 0;
     const c = Number(n.mobil) || 0;
+    const bu = Number(n.bus) || 0;
     const t = Number(n.truk) || 0;
     totalMotor += m;
     totalMobil += c;
+    totalBus += bu;
     totalTruk += t;
-    totalAll += m + c + t;
+    totalAll += m + c + bu + t;
     if (n.enabled !== false) {
       activeTotal += 1;
       if (n.online) liveCount += 1;
@@ -506,6 +521,7 @@ function renderMapPanels() {
   const denom = Math.max(totalAll, 1);
   if (el.splitMotor) el.splitMotor.style.width = `${(totalMotor / denom) * 100}%`;
   if (el.splitMobil) el.splitMobil.style.width = `${(totalMobil / denom) * 100}%`;
+  if (el.splitBus) el.splitBus.style.width = `${(totalBus / denom) * 100}%`;
   if (el.splitTruk) el.splitTruk.style.width = `${(totalTruk / denom) * 100}%`;
 
   const filtered = list.filter(([, n]) => matchesFilter(n));
@@ -777,6 +793,7 @@ function renderAnalytics(node) {
   el.sumTotal.textContent = fmtNum.format(total);
   el.countMotor.textContent = fmtNum.format(node.motor || 0);
   el.countMobil.textContent = fmtNum.format(node.mobil || 0);
+  el.countBus.textContent = fmtNum.format(node.bus || 0);
   el.countTruk.textContent = fmtNum.format(node.truk || 0);
 
   el.avgHour.textContent = fmtNum.format(node.avg_per_hour || 0);
@@ -821,10 +838,10 @@ function renderDirectionSummary(node) {
   el.dirSummaryList.innerHTML = keys
     .map((k) => {
       const c = dirs[k] || {};
-      const t = (c.motor || 0) + (c.mobil || 0) + (c.truk || 0);
+      const t = (c.motor || 0) + (c.mobil || 0) + (c.bus || 0) + (c.truk || 0);
       return `<div class="dir-row">
         <strong>${escapeHtml(k)}</strong>
-        <span class="tabular">Mtr ${fmtNum.format(c.motor || 0)} · Mbl ${fmtNum.format(c.mobil || 0)} · Trk ${fmtNum.format(c.truk || 0)} · <b>${fmtNum.format(t)}</b></span>
+        <span class="tabular">Mtr ${fmtNum.format(c.motor || 0)} · Mbl ${fmtNum.format(c.mobil || 0)} · Bus ${fmtNum.format(c.bus || 0)} · Trk ${fmtNum.format(c.truk || 0)} · <b>${fmtNum.format(t)}</b></span>
       </div>`;
     })
     .join("");
@@ -837,7 +854,7 @@ function renderHourlyChart(node) {
     const key = String(h).padStart(2, "0");
     const b = hc[key];
     if (b) {
-      const tot = (b.motor || 0) + (b.mobil || 0) + (b.truk || 0);
+      const tot = (b.motor || 0) + (b.mobil || 0) + (b.bus || 0) + (b.truk || 0);
       if (tot > maxTotal) maxTotal = tot;
     }
   }
@@ -854,21 +871,24 @@ function renderHourlyChart(node) {
   let barsHtml = "";
   for (let h = 0; h < 24; h++) {
     const key = String(h).padStart(2, "0");
-    const b = hc[key] || { motor: 0, mobil: 0, truk: 0 };
+    const b = hc[key] || { motor: 0, mobil: 0, bus: 0, truk: 0 };
     const m = b.motor || 0;
     const c = b.mobil || 0;
+    const bu = b.bus || 0;
     const t = b.truk || 0;
-    const tot = m + c + t;
+    const tot = m + c + bu + t;
     const hPct = tot > 0 ? Math.max(4, Math.round((tot / maxTotal) * 100)) : 2;
     const mPct = tot > 0 ? (m / tot) * 100 : 0;
     const cPct = tot > 0 ? (c / tot) * 100 : 0;
+    const buPct = tot > 0 ? (bu / tot) * 100 : 0;
     const tPct = tot > 0 ? (t / tot) * 100 : 0;
     const active = selectedHour === key ? " is-active" : "";
 
-    barsHtml += `<button type="button" class="bar-col${active}" data-hour="${key}" title="Jam ${key}:00 - Total ${tot} (Motor ${m}, Mobil ${c}, Truk ${t})">
+    barsHtml += `<button type="button" class="bar-col${active}" data-hour="${key}" title="Jam ${key}:00 - Total ${tot} (Motor ${m}, Mobil ${c}, Bus ${bu}, Truk ${t})">
       <div class="bar-stack" style="height:${hPct}%">
         <span class="bar-seg-motor" style="height:${mPct}%"></span>
         <span class="bar-seg-mobil" style="height:${cPct}%"></span>
+        <span class="bar-seg-bus" style="height:${buPct}%"></span>
         <span class="bar-seg-truk" style="height:${tPct}%"></span>
       </div>
     </button>`;
@@ -918,6 +938,7 @@ function renderSlotDetail(node) {
 
   let sumM = 0;
   let sumC = 0;
+  let sumB = 0;
   let sumT = 0;
   const rows = [0, 15, 30, 45].map((mm) => {
     const key = `${selectedHour}:${String(mm).padStart(2, "0")}`;
@@ -927,10 +948,12 @@ function renderSlotDetail(node) {
       : raw;
     const m = bucket.motor || 0;
     const c = bucket.mobil || 0;
+    const bu = bucket.bus || 0;
     const t = bucket.truk || 0;
-    const tot = m + c + t;
+    const tot = m + c + bu + t;
     sumM += m;
     sumC += c;
+    sumB += bu;
     sumT += t;
     const endMm = mm + 15;
     const endLabel =
@@ -941,6 +964,7 @@ function renderSlotDetail(node) {
       <td>${key} - ${endLabel}</td>
       <td>${fmtNum.format(m)}</td>
       <td>${fmtNum.format(c)}</td>
+      <td>${fmtNum.format(bu)}</td>
       <td>${fmtNum.format(t)}</td>
       <td><strong>${fmtNum.format(tot)}</strong></td>
     </tr>`;
@@ -951,8 +975,9 @@ function renderSlotDetail(node) {
     <td>Total Jam ${selectedHour}:00</td>
     <td>${fmtNum.format(sumM)}</td>
     <td>${fmtNum.format(sumC)}</td>
+    <td>${fmtNum.format(sumB)}</td>
     <td>${fmtNum.format(sumT)}</td>
-    <td>${fmtNum.format(sumM + sumC + sumT)}</td>
+    <td>${fmtNum.format(sumM + sumC + sumB + sumT)}</td>
   </tr>`;
 }
 
@@ -1415,6 +1440,9 @@ function selectCrudNode(nodeId) {
   el.crudLng.value = n.lng ?? "";
   el.crudTruckArea.value = n.truck_min_area ?? "";
   el.crudHeightRatio.value = n.truck_min_height_ratio ?? "";
+  el.crudBusArea.value = n.bus_min_area ?? "";
+  el.crudBusHeightRatio.value = n.bus_min_height_ratio ?? "";
+  el.crudCarArea.value = n.car_min_area ?? "";
   el.crudScaleFar.value = n.scale_far ?? "";
   el.crudScaleNear.value = n.scale_near ?? "";
   el.crudDirections.value = Array.isArray(n.allowed_directions)
@@ -2084,6 +2112,16 @@ function bindEvents() {
     if (!crudEditingId && el.crudId.value.trim()) payload.id = el.crudId.value.trim();
     if (el.crudTruckArea.value) payload.truck_min_area = Number(el.crudTruckArea.value);
     if (el.crudHeightRatio.value) payload.truck_min_height_ratio = Number(el.crudHeightRatio.value);
+    const optNumOrNull = (val) => (val.trim() !== "" ? Number(val) : null);
+    if (crudEditingId || el.crudBusArea.value.trim() !== "") {
+      payload.bus_min_area = optNumOrNull(el.crudBusArea.value);
+    }
+    if (crudEditingId || el.crudBusHeightRatio.value.trim() !== "") {
+      payload.bus_min_height_ratio = optNumOrNull(el.crudBusHeightRatio.value);
+    }
+    if (crudEditingId || el.crudCarArea.value.trim() !== "") {
+      payload.car_min_area = optNumOrNull(el.crudCarArea.value);
+    }
     if (el.crudScaleFar.value) payload.scale_far = Number(el.crudScaleFar.value);
     if (el.crudScaleNear.value) payload.scale_near = Number(el.crudScaleNear.value);
     if (el.crudDirections.value.trim()) {

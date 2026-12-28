@@ -10,8 +10,8 @@
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
         integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
         crossorigin="">
-  <link rel="stylesheet" href="css/tokens.css?v=7">
-  <link rel="stylesheet" href="css/liquid-glass.css?v=7">
+  <link rel="stylesheet" href="css/tokens.css?v=8">
+  <link rel="stylesheet" href="css/liquid-glass.css?v=8">
 </head>
 <body>
 
@@ -169,7 +169,8 @@
         <div class="hover-counts">
           <div class="hover-count-cell"><span>Motor</span><strong id="hover-motor">0</strong></div>
           <div class="hover-count-cell"><span>Mobil</span><strong id="hover-mobil">0</strong></div>
-          <div class="hover-count-cell"><span>Truk/Bus</span><strong id="hover-truk">0</strong></div>
+          <div class="hover-count-cell"><span>Bus</span><strong id="hover-bus">0</strong></div>
+          <div class="hover-count-cell"><span>Truk</span><strong id="hover-truk">0</strong></div>
         </div>
       </div>
 
@@ -210,12 +211,14 @@
           <div class="class-split" aria-label="Sebaran kelas kendaraan jaringan">
             <span class="class-seg seg-motor" id="class-split-motor" title="Motor"></span>
             <span class="class-seg seg-mobil" id="class-split-mobil" title="Mobil"></span>
-            <span class="class-seg seg-truk" id="class-split-truk" title="Truk/Bus"></span>
+            <span class="class-seg seg-bus" id="class-split-bus" title="Bus"></span>
+            <span class="class-seg seg-truk" id="class-split-truk" title="Truk"></span>
           </div>
           <div class="class-split-key" aria-hidden="true">
             <span><i class="dot-motor"></i>Motor</span>
             <span><i class="dot-mobil"></i>Mobil</span>
-            <span><i class="dot-truk"></i>Truk/Bus</span>
+            <span><i class="dot-bus"></i>Bus</span>
+            <span><i class="dot-truk"></i>Truk</span>
           </div>
         </div>
 
@@ -372,7 +375,7 @@
 
         <aside class="analytics liquid-glass" aria-label="Panel analitik">
           <section class="metric-grid" aria-label="Hitungan kendaraan saat ini">
-            <article class="metric-cell">
+            <article class="metric-cell metric-cell-total">
               <span class="metric-label">TOTAL</span>
               <strong class="metric-val" id="sum-total">0</strong>
             </article>
@@ -385,7 +388,11 @@
               <strong class="metric-val" id="count-mobil">0</strong>
             </article>
             <article class="metric-cell">
-              <span class="metric-label"><i class="dot-truk"></i>TRUK/BUS</span>
+              <span class="metric-label"><i class="dot-bus"></i>BUS</span>
+              <strong class="metric-val" id="count-bus">0</strong>
+            </article>
+            <article class="metric-cell">
+              <span class="metric-label"><i class="dot-truk"></i>TRUK</span>
               <strong class="metric-val" id="count-truk">0</strong>
             </article>
           </section>
@@ -417,7 +424,7 @@
             </div>
             <p class="gauge-note" id="occ-note">Menunggu data deteksi.</p>
             <div class="mkji-strip" aria-label="Metrik rekayasa lalu lintas MKJI 1997">
-              <div class="mkji-cell" title="Satuan Mobil Penumpang (Motor 0.25, Mobil 1.0, Truk/Bus 1.3)">
+              <div class="mkji-cell" title="Satuan Mobil Penumpang (Motor 0.25, Mobil 1.0, Bus 1.3, Truk 1.3)">
                 <span>SMP TOTAL</span>
                 <strong id="mkji-smp-total">0.0</strong>
               </div>
@@ -481,7 +488,8 @@
               <ul class="chart-legend" aria-label="Keterangan warna kelas kendaraan">
                 <li><i class="dot-motor"></i>Motor</li>
                 <li><i class="dot-mobil"></i>Mobil</li>
-                <li><i class="dot-truk"></i>Truk/Bus</li>
+                <li><i class="dot-bus"></i>Bus</li>
+                <li><i class="dot-truk"></i>Truk</li>
               </ul>
             </div>
 
@@ -501,7 +509,7 @@
               </div>
               <table class="slot-table" aria-label="Rincian kendaraan per 15 menit">
                 <thead>
-                  <tr><th>Interval</th><th>Motor</th><th>Mobil</th><th>Truk/Bus</th><th>Total</th></tr>
+                  <tr><th>Interval</th><th>Motor</th><th>Mobil</th><th>Bus</th><th>Truk</th><th>Total</th></tr>
                 </thead>
                 <tbody id="slot-detail-body"></tbody>
                 <tfoot id="slot-detail-foot"></tfoot>
@@ -591,7 +599,7 @@
                   <label for="crud-truck-area">Truck Min Area (px&sup2;)</label>
                   <span class="field-help">
                     <button type="button" class="field-help-btn" aria-label="Penjelasan Truck Min Area" aria-expanded="false" aria-describedby="help-truck-area">!</button>
-                    <span class="field-help-popover" id="help-truck-area" role="tooltip">Ukuran kotak deteksi minimum agar kendaraan dianggap Truk atau Bus.</span>
+                    <span class="field-help-popover" id="help-truck-area" role="tooltip">Ukuran kotak deteksi minimum agar kendaraan dianggap Truk.</span>
                   </span>
                 </div>
                 <input type="number" step="100" id="crud-truck-area" placeholder="14000">
@@ -606,6 +614,20 @@
                 </div>
                 <input type="number" step="0.005" min="0" max="1" id="crud-height-ratio" placeholder="0.06">
               </div>
+            </div>
+            <div class="crud-row-2">
+              <div class="crud-field">
+                <label for="crud-bus-area">Bus Min Area (px&sup2;)</label>
+                <input type="number" step="100" id="crud-bus-area" placeholder="otomatis 0.75&times;">
+              </div>
+              <div class="crud-field">
+                <label for="crud-bus-height-ratio">Bus Min Height Ratio</label>
+                <input type="number" step="0.005" min="0" max="1" id="crud-bus-height-ratio" placeholder="otomatis 0.85&times;">
+              </div>
+            </div>
+            <div class="crud-field">
+              <label for="crud-car-area">Car Min Area (px&sup2;)</label>
+              <input type="number" step="100" id="crud-car-area" placeholder="3000">
             </div>
             <div class="crud-row-2">
               <div class="crud-field">
@@ -635,6 +657,6 @@
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
           integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
           crossorigin="" defer></script>
-  <script src="js/app.js?v=7" defer></script>
+  <script src="js/app.js?v=8" defer></script>
 </body>
 </html>

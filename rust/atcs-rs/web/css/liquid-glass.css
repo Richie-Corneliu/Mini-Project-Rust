@@ -662,6 +662,7 @@ button {
 .class-seg { height: 100%; transition: width 0.35s var(--spring-snappy); }
 .seg-motor { background: var(--motor-color); }
 .seg-mobil { background: var(--mobil-color); }
+.seg-bus { background: var(--bus-color); }
 .seg-truk { background: var(--truk-color); }
 
 .class-split-key {
@@ -678,7 +679,7 @@ button {
   gap: 5px;
 }
 
-.dot-motor, .dot-mobil, .dot-truk {
+.dot-motor, .dot-mobil, .dot-bus, .dot-truk {
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -686,6 +687,7 @@ button {
 }
 .dot-motor { background: var(--motor-color); }
 .dot-mobil { background: var(--mobil-color); }
+.dot-bus { background: var(--bus-color); }
 .dot-truk { background: var(--truk-color); }
 
 .menu-list-head {
@@ -930,14 +932,15 @@ button {
 .hover-counts {
   margin-top: 8px;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 6px;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
 }
 
 .hover-count-cell {
   background: var(--surface-card);
   border-radius: var(--r-xs);
-  padding: 5px 6px;
+  padding: 5px 4px;
+  min-width: 0;
   text-align: center;
 }
 
@@ -948,7 +951,7 @@ button {
 }
 
 .hover-count-cell strong {
-  font-size: 13px;
+  font-size: 12.5px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1381,6 +1384,17 @@ button {
   padding: 10px 12px;
 }
 
+.metric-cell-total {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.metric-cell-total .metric-val {
+  margin-top: 0;
+}
+
 .metric-label {
   display: flex;
   align-items: center;
@@ -1707,6 +1721,7 @@ button {
 
 .bar-seg-motor { background: var(--motor-color); }
 .bar-seg-mobil { background: var(--mobil-color); }
+.bar-seg-bus { background: var(--bus-color); }
 .bar-seg-truk { background: var(--truk-color); }
 
 .chart-axis {

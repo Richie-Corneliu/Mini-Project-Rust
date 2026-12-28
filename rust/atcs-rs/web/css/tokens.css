@@ -21,9 +21,10 @@
   --p-indigo-500: #5e5ce6;
 
   /* Vehicle class legend colors (functional, high contrast) */
-  --p-motor: #38bdf8;
+  --p-motor: #22c55e;
   --p-mobil: #fbbf24;
-  --p-truk: #fb7185;
+  --p-bus: #38bdf8;
+  --p-truk: #ef4444;
 
   /* Radii hierarchy */
   --r-xs: 8px;
@@ -95,6 +96,7 @@
 
   --motor-color: var(--p-motor);
   --mobil-color: var(--p-mobil);
+  --bus-color: var(--p-bus);
   --truk-color: var(--p-truk);
 }
 
@@ -138,8 +140,9 @@
   --thumb-border: rgba(15, 23, 42, 0.12);
   --scrim-bg: rgba(15, 23, 42, 0.36);
 
-  --motor-color: #0284c7;
+  --motor-color: #15803d;
   --mobil-color: #b45309;
+  --bus-color: #0284c7;
   --truk-color: #be123c;
 }
 
