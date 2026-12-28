@@ -223,3 +223,142 @@ def test_hover_preview_focus_ttl_and_stream_disconnect(monkeypatch):
             srv.latest_frames.pop(nid, None)
             srv._frame_seqs.pop(nid, None)
             srv._node_frame_sizes.pop(nid, None)
+
+
+def test_update_node_preserves_global_bus_calibration_fallback(monkeypatch, tmp_path):
+    """In-place _update_node keeps settings.yaml detector.bus_* defaults on nama edit or override clear."""
+    import threading
+    import main as main_mod
+    from src.utils.stats_store import StatsStore
+
+    class _FakeDet:
+        def configure_perspective_from_polygons(self, zones):
+            return None
+
+    class _FakeStreamer:
+        def start(self):
+            return None
+
+        def stop(self):
+            return None
+
+        def is_frozen(self):
+            return False
+
+        def effective_fps(self, default=25.0):
+            return 25.0
+
+    class _FakeCounter:
+        def __init__(self, bus_min_area, bus_min_height_ratio):
+            self._zone_lock = threading.RLock()
+            self.zones = []
+            self.total = 0
+            self.total_by_class = {}
+            self.n_frames = 0
+            self.bus_min_area = bus_min_area
+            self.bus_min_height_ratio = bus_min_height_ratio
+            self.bus_promote_max_aspect = 3.0
+            self.bus_truck_flip_frames = 4
+
+        def update_thresholds(self, **kwargs):
+            return None
+
+        def get_counts_by_direction(self):
+            return {}
+
+    class _FakeBatch:
+        def __init__(self, *args, **kwargs):
+            self._cond = threading.Condition()
+            self.max_batch = 1
+
+        def start(self):
+            return self
+
+        def stop(self, timeout=5.0):
+            return None
+
+    created_counters = []
+    observed = []
+    stop_hook = []
+
+    def _fake_build_pipeline(node_cfg, zones, source, debug):
+        dc = node_cfg["detector"]
+        cc = node_cfg.get("counter", {})
+        c = _FakeCounter(
+            bus_min_area=cc.get("bus_min_area", dc.get("bus_min_area")),
+            bus_min_height_ratio=cc.get("bus_min_height_ratio", dc.get("bus_min_height_ratio")),
+        )
+        created_counters.append(c)
+        return _FakeStreamer(), c, None
+
+    def _capture_hooks(on_create=None, on_update=None, on_delete=None, nodes_path=None):
+        if on_update is None:
+            return None
+        c = created_counters[0]
+        observed.append(("initial", c.bus_min_area, c.bus_min_height_ratio))
+
+        # 1. Edit nama only (no bus_* keys in node payload) -> keeps global defaults
+        on_update("node_01", {"id": "node_01", "nama": "Simpang Renamed"}, source_changed=False)
+        observed.append(("nama_only", c.bus_min_area, c.bus_min_height_ratio))
+
+        # 2. Apply explicit per-node overrides
+        on_update(
+            "node_01",
+            {
+                "id": "node_01",
+                "nama": "Simpang Override",
+                "bus_min_area": 11500.0,
+                "bus_min_height_ratio": 0.08,
+            },
+            source_changed=False,
+        )
+        observed.append(("override", c.bus_min_area, c.bus_min_height_ratio))
+
+        # 3. Clear per-node overrides (explicit None) -> falls back to global defaults
+        on_update(
+            "node_01",
+            {
+                "id": "node_01",
+                "nama": "Simpang Cleared",
+                "bus_min_area": None,
+                "bus_min_height_ratio": None,
+            },
+            source_changed=False,
+        )
+        observed.append(("cleared", c.bus_min_area, c.bus_min_height_ratio))
+
+        if stop_hook:
+            stop_hook[0]()
+
+    monkeypatch.setattr(main_mod, "_build_detector", lambda *a, **kw: _FakeDet())
+    monkeypatch.setattr(main_mod, "_build_pipeline", _fake_build_pipeline)
+    monkeypatch.setattr(main_mod, "BatchInferenceCoordinator", _FakeBatch)
+    monkeypatch.setattr(main_mod, "uvicorn", type("_U", (), {"run": staticmethod(lambda *a, **kw: None)}))
+    monkeypatch.setattr(main_mod, "register_shutdown_hook", lambda fn: stop_hook.append(fn) if fn else None)
+    monkeypatch.setattr(main_mod, "register_node_lifecycle_hooks", _capture_hooks)
+    monkeypatch.setattr(
+        main_mod.StatsStore,
+        "from_config",
+        classmethod(lambda cls, _cfg: StatsStore(tmp_path / "daily_stats.json", min_persist_uptime_seconds=0.0)),
+    )
+    monkeypatch.setattr(main_mod, "_ai_worker", lambda *a, **kw: None)
+    monkeypatch.setattr(main_mod, "_display_worker", lambda *a, **kw: None)
+
+    cfg = {
+        "stream": {"source": "0"},
+        "zones": [],
+        "detector": {
+            "bus_min_area": 9000.0,
+            "bus_min_height_ratio": 0.055,
+        },
+        "counter": {},
+    }
+    nodes = [{"id": "node_01", "nama": "Simpang Awal", "source": "0", "enabled": True}]
+    rc = main_mod.run_multi(cfg, nodes, duration=1.0, nodes_path=str(tmp_path / "nodes.yaml"))
+    assert rc == 0
+    assert observed == [
+        ("initial", 9000.0, 0.055),
+        ("nama_only", 9000.0, 0.055),
+        ("override", 11500.0, 0.08),
+        ("cleared", 9000.0, 0.055),
+    ]

@@ -1660,6 +1660,7 @@ def run_multi(cfg, nodes, duration=None, debug=False,
             _start_node(n)
             return
         det_over, counter_cfg = _build_node_overrides(n)
+        dc = cfg.get("detector", {})
         with gpu_lock:
             entry["det_over"].clear()
             entry["det_over"].update(det_over)
@@ -1677,12 +1678,26 @@ def run_multi(cfg, nodes, duration=None, debug=False,
             min_track_frames=counter_cfg.get("min_track_frames"),
             **_extract_counter_motion_kwargs(counter_cfg),
         )
+        eff_bus_area = next(
+            (v for v in (
+                counter_cfg.get("bus_min_area"),
+                det_over.get("bus_min_area"),
+                dc.get("bus_min_area"),
+            ) if v is not None),
+            None,
+        )
+        eff_bus_h_ratio = next(
+            (v for v in (
+                counter_cfg.get("bus_min_height_ratio"),
+                det_over.get("bus_min_height_ratio"),
+                dc.get("bus_min_height_ratio"),
+            ) if v is not None),
+            None,
+        )
         _apply_counter_bus_overrides(
             entry["counter"],
-            bus_min_area=counter_cfg.get("bus_min_area", det_over.get("bus_min_area")),
-            bus_min_height_ratio=counter_cfg.get(
-                "bus_min_height_ratio", det_over.get("bus_min_height_ratio")
-            ),
+            bus_min_area=eff_bus_area,
+            bus_min_height_ratio=eff_bus_h_ratio,
             bus_promote_max_aspect=counter_cfg.get("bus_promote_max_aspect"),
             bus_truck_flip_frames=counter_cfg.get("bus_truck_flip_frames"),
         )
