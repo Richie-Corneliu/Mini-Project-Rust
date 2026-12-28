@@ -8,8 +8,11 @@ import time
 import numpy as np
 import supervision as sv
 
-from src.core.detector import (apply_size_heuristics, cross_class_nms,
-                               reclassify_small_cars, reclassify_small_trucks)
+from src.core.detector import (BUS_CLS, HEAVY_CLS, TRUCK_ONLY_CLS,
+                               apply_size_heuristics, cross_class_nms,
+                               is_heavy_cls, reclassify_small_cars,
+                               reclassify_small_trucks,
+                               suppress_duplicates_and_nested)
 from src.core.zone_counter import ZoneCounter
 from src.utils.logger import AuditLogger
 
@@ -211,7 +214,7 @@ def test_moving_object_counted():
 
 def test_cabin_inside_truck_suppressed():
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [400, 0], [400, 400], [0, 400]]))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 7: "truk/bus"})
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 7: "truk"})
     t = time.monotonic()
     # frame 1: car cabin + whole truck together; car starts the displacement clock
     zc.update(_dets([[80, 80, 120, 120], [70, 70, 210, 210]], [2, 7], tid=[1, 2]), now=t)
@@ -252,7 +255,7 @@ def test_still_low_conf_never_counts():
 def test_same_size_car_not_suppressed_as_cabin():
     """A car the same size as the truck it's beside is not suppressed as a cabin."""
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [600, 0], [600, 600], [0, 600]]))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 7: "truk/bus"})
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 7: "truk"})
     t = time.monotonic()
     # frame 1: car left-of-truck, start centroid (275,100)
     zc.update(_dets([[150, 0, 400, 200], [0, 0, 400, 200]], [2, 7], tid=[1, 2]), now=t)
@@ -271,7 +274,7 @@ def _cabin_frame(flagged):
     move 50px so the displacement gate passes. `flagged` adds the reclassified
     marker to the car row."""
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [400, 0], [400, 400], [0, 400]]))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 7: "truk/bus"},
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 7: "truk"},
                      min_displacement_px=50)
     t = time.monotonic()
     mark = [flagged, False] if flagged is not None else None
@@ -352,35 +355,35 @@ def test_pickup_mid_zone_flip_single_count():
     """One tracker_id enters as truck, flips to car inside the zone: the count
     must re-attribute truck -> car atomically, never double count."""
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [400, 0], [400, 400], [0, 400]]))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 7: "truk/bus"},
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 7: "truk"},
                      min_displacement_px=0)
     t = time.monotonic()
     evs = []
     for i in range(2):   # truck on the boundary
         evs += zc.update(_dets([[90, 90, 130, 130]], [7], tid=[1]), now=t + i)
-    assert zc.total == 1 and zc.total_by_class["truk/bus"] == 1, dict(zc.total_by_class)
+    assert zc.total == 1 and zc.total_by_class["truk"] == 1, dict(zc.total_by_class)
     for i in range(5):   # perspective shift: RT-DETR now reads car mid-zone
         evs += zc.update(_dets([[92, 92, 132, 132]], [2], tid=[1]),
                          now=t + 2 + i)
     assert zc.total == 1, zc.total
-    assert zc.total_by_class["truk/bus"] == 0, dict(zc.total_by_class)
+    assert zc.total_by_class["truk"] == 0, dict(zc.total_by_class)
     assert zc.total_by_class["mobil"] == 1, dict(zc.total_by_class)
     re = [e for e in evs if e.get("reattributed_from")]
     assert len(re) == 1 and re[0]["class_name"] == "mobil", evs
-    assert re[0]["reattributed_from"] == "truk/bus", re
+    assert re[0]["reattributed_from"] == "truk", re
 
 
 def test_pickup_flip_back_to_truck_is_noop():
     """A one-frame car flicker that votes back to truck must not move buckets."""
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [400, 0], [400, 400], [0, 400]]))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 7: "truk/bus"},
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 7: "truk"},
                      min_displacement_px=0)
     t = time.monotonic()
     for i in range(3):
         zc.update(_dets([[90, 90, 130, 130]], [7], tid=[1]), now=t + i)
     ev = zc.update(_dets([[92, 92, 132, 132]], [2], tid=[1]), now=t + 3)
     assert not ev, ev
-    assert zc.total_by_class["truk/bus"] == 1, dict(zc.total_by_class)
+    assert zc.total_by_class["truk"] == 1, dict(zc.total_by_class)
     assert zc.total_by_class["mobil"] == 0, dict(zc.total_by_class)
 
 
@@ -458,7 +461,7 @@ def test_approaching_car_does_not_upgrade_to_truck():
         evs += zc.update(_dets(box, [7], tid=[1]), now=t + 4 + i)
     assert zc.total == 1, zc.total
     assert zc.total_by_class["mobil"] == 1, dict(zc.total_by_class)
-    assert zc.total_by_class.get("truk/bus", 0) == 0, dict(zc.total_by_class)
+    assert zc.total_by_class.get("truk", 0) == 0, dict(zc.total_by_class)
     assert not any(e.get("reattributed_from") for e in evs), evs
 
 
@@ -466,7 +469,7 @@ def test_turning_car_box_inflation_stays_car():
     """Same lock from a diagonal turn: box area balloons past truck_min_area
     while the tracker id stays a car."""
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [400, 0], [400, 400], [0, 400]]))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 5: "truk/bus"},
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 5: "bus"},
                      min_displacement_px=0)
     t = time.monotonic()
     for i in range(3):
@@ -475,14 +478,14 @@ def test_turning_car_box_inflation_stays_car():
         zc.update(_dets([[100, 100, 200, 200]], [5], tid=[1]), now=t + 3 + i)
     assert zc.total == 1, zc.total
     assert zc.total_by_class["mobil"] == 1, dict(zc.total_by_class)
-    assert zc.total_by_class.get("truk/bus", 0) == 0, dict(zc.total_by_class)
+    assert zc.total_by_class.get("bus", 0) == 0, dict(zc.total_by_class)
 
 
 def test_truck_opening_still_reattributes_to_car():
     """Car lock must not block the pickup path: a track that opens as truck
     still re-attributes to car once the vote stabilizes."""
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [400, 0], [400, 400], [0, 400]]))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 7: "truk/bus"},
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 7: "truk"},
                      min_displacement_px=0)
     t = time.monotonic()
     evs = []
@@ -492,8 +495,8 @@ def test_truck_opening_still_reattributes_to_car():
         evs += zc.update(_dets([[92, 92, 132, 132]], [2], tid=[1]), now=t + 2 + i)
     assert zc.total == 1, zc.total
     assert zc.total_by_class["mobil"] == 1, dict(zc.total_by_class)
-    assert zc.total_by_class.get("truk/bus", 0) == 0, dict(zc.total_by_class)
-    assert any(e.get("reattributed_from") == "truk/bus" for e in evs), evs
+    assert zc.total_by_class.get("truk", 0) == 0, dict(zc.total_by_class)
+    assert any(e.get("reattributed_from") == "truk" for e in evs), evs
 
 
 def test_small_car_demoted_to_motorcycle():
@@ -535,7 +538,7 @@ def test_demoted_car_still_suppressed_as_cabin():
     """A car box demoted to motorcycle by car_min_area, but geometrically the
     cabin of a truck, must still be discarded — not counted as a bike."""
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [400, 0], [400, 400], [0, 400]]))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 3: "motor", 7: "truk/bus"},
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 3: "motor", 7: "truk"},
                      min_displacement_px=50)
     t = time.monotonic()
     # cabin box 40x40=1600 (< car_min_area) + truck box; both move 50px.
@@ -615,18 +618,18 @@ def test_in_zone_occlusion_id_switch_not_double_counted():
 
 
 def test_in_zone_ghost_handover_preserves_reattribution():
-    """A pickup counted as truck/bus is occluded for 2 frames and comes back as
+    """A pickup counted as truk is occluded for 2 frames and comes back as
     tid=2 reading car. The handover carries the counted latch AND the class
     history over, so atomic re-attribution still fires: total stays 1 while the
-    count moves from truk/bus to mobil."""
+    count moves from truk to mobil."""
     zone = sv.PolygonZone(polygon=np.array([[100, 200], [600, 200],
                                             [600, 500], [100, 500]]))
     zc = ZoneCounter([zone], class_labels={2: "mobil", 3: "motor",
-                                           5: "truk/bus", 7: "truk/bus"},
+                                           5: "bus", 7: "truk"},
                      min_displacement_px=0, min_track_frames=1)
     t = time.monotonic()
     ev = zc.update(_dets([[280, 230, 320, 270]], [7], tid=[1]), now=t)
-    assert len(ev) == 1 and ev[0]["class_name"] == "truk/bus", ev
+    assert len(ev) == 1 and ev[0]["class_name"] == "truk", ev
     assert not zc.update(_dets([[280, 270, 320, 310]], [7], tid=[1]), now=t + 1)
     for k in (2, 3):                                     # 2 frames occluded
         assert not zc.update(sv.Detections.empty(), now=t + k)
@@ -636,11 +639,11 @@ def test_in_zone_ghost_handover_preserves_reattribution():
                                  conf=[0.95], tid=[2]), now=t + k)
     assert zc.total == 1, later                          # never counted twice
     assert zc.ghost_handovers == 1
-    assert zc.total_by_class["truk/bus"] == 0
+    assert zc.total_by_class["truk"] == 0
     assert zc.total_by_class["mobil"] == 1
     flips = [e for e in later if e.get("reattributed_from")]
     assert len(flips) == 1, flips
-    assert flips[0]["reattributed_from"] == "truk/bus"
+    assert flips[0]["reattributed_from"] == "truk"
     assert flips[0]["class_name"] == "mobil" and flips[0]["track_id"] == 2
 
 
@@ -881,9 +884,9 @@ def test_dense_following_motorcycles_not_swallowed_by_ghost_handover():
 
 def test_mobil_strict_lock_prevents_late_upgrade_or_reattribution_to_truk():
     """A track first seen or counted as mobil never upgrades or reattributes to
-    truk/bus even after 15+ consecutive inflated truck predictions near the bottom."""
+    bus/truk even after 15+ consecutive inflated truck predictions near the bottom."""
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [500, 0], [500, 500], [0, 500]]))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 5: "truk/bus", 7: "truk/bus"})
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 5: "bus", 7: "truk"})
     t = time.monotonic()
 
     # Case 1: Counted as mobil after 2 frames, then 16 frames of raw class 7 (box inflation)
@@ -897,7 +900,7 @@ def test_mobil_strict_lock_prevents_late_upgrade_or_reattribution_to_truk():
     assert not any(e.get("reattributed_from") for e in later), later
     assert zc.total == 1
     assert zc.total_by_class["mobil"] == 1
-    assert zc.total_by_class.get("truk/bus", 0) == 0
+    assert zc.total_by_class.get("truk", 0) == 0
 
     # Case 2: Seen once as mobil before zone, then 10 frames of raw class 7 entering zone
     zc.update(_dets([[300, 10, 340, 50]], [2], tid=[2]), now=t + 20)
@@ -908,15 +911,15 @@ def test_mobil_strict_lock_prevents_late_upgrade_or_reattribution_to_truk():
     assert len(ev2) == 1 and ev2[0]["class_name"] == "mobil"
     assert zc.total == 2
     assert zc.total_by_class["mobil"] == 2
-    assert zc.total_by_class.get("truk/bus", 0) == 0
+    assert zc.total_by_class.get("truk", 0) == 0
 
 
 def test_receding_medium_truck_locked_against_shrink_demotion():
-    """Medium truck confirmed near/mid as truk/bus moves up (dy < 0) into upper
+    """Medium truck confirmed near/mid as truk moves up (dy < 0) into upper
     polygon where raw class drops to mobil while remaining >= 0.85x effective
-    truck area: stays truk/bus via _truck_lock_latched (and across Ghost ID Handover)."""
+    truck area: stays truk via _truck_lock_latched (and across Ghost ID Handover)."""
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [500, 0], [500, 500], [0, 500]]))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 5: "truk/bus", 7: "truk/bus"},
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 5: "bus", 7: "truk"},
                      dedup_cooldown_sec=0.0)
     t = time.monotonic()
 
@@ -928,7 +931,7 @@ def test_receding_medium_truck_locked_against_shrink_demotion():
         ev_k = zc.update(d, now=t + k)
         if k == 1:
             # Zone entry never waits for confirmation: counted immediately once disp >= 12px
-            assert len(ev_k) == 1 and ev_k[0]["class_name"] == "truk/bus"
+            assert len(ev_k) == 1 and ev_k[0]["class_name"] == "truk"
     assert 1 in zc._truck_lock_latched
 
     # Frames 3..8: moves away upward into upper polygon; raw class drops to mobil (2)
@@ -941,7 +944,7 @@ def test_receding_medium_truck_locked_against_shrink_demotion():
                                  [2], conf=[0.95], tid=[1]), now=t + 2 + k)
     assert not any(e.get("reattributed_from") for e in later), later
     assert zc.total == 1
-    assert zc.total_by_class["truk/bus"] == 1
+    assert zc.total_by_class["truk"] == 1
     assert zc.total_by_class.get("mobil", 0) == 0
 
     # Brief occlusion + Ghost ID Handover preserves _truck_lock_latched on tid=2
@@ -950,7 +953,7 @@ def test_receding_medium_truck_locked_against_shrink_demotion():
     ev_ho += zc.update(_dets([[205, 35, 295, 105]], [2], conf=[0.95], tid=[2]), now=t + 12)
     assert not ev_ho and zc.ghost_handovers == 1
     assert 2 in zc._truck_lock_latched
-    assert zc.total == 1 and zc.total_by_class["truk/bus"] == 1
+    assert zc.total == 1 and zc.total_by_class["truk"] == 1
 
 
 def test_approaching_medium_truck_promotes_after_consecutive_validated_frames():
@@ -958,7 +961,7 @@ def test_approaching_medium_truck_promotes_after_consecutive_validated_frames():
     promotes on 5th consecutive perspective-validated frame, or fast-tracks in 2 frames
     when >= 1.5x effective area and >= 1.2x effective height."""
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [600, 0], [600, 600], [0, 600]]))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 5: "truk/bus", 7: "truk/bus"},
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 5: "bus", 7: "truk"},
                      truck_min_area=12000.0)
     t = time.monotonic()
 
@@ -979,7 +982,7 @@ def test_approaching_medium_truck_promotes_after_consecutive_validated_frames():
     d5.data["perspective_truck"] = np.array([True], dtype=bool)
     ev5 = zc.update(d5, now=t + 6)
     assert len(ev5) == 1 and ev5[0]["reattributed_from"] == "mobil"
-    assert ev5[0]["class_name"] == "truk/bus"
+    assert ev5[0]["class_name"] == "truk"
     assert 1 not in zc._car_lock_latched and 1 in zc._truck_lock_latched
 
     # Case B: Fast-track daytime truck (>= 1.5x eff_area AND >= 1.2x eff_h) promotes in 2 frames
@@ -999,17 +1002,17 @@ def test_approaching_medium_truck_promotes_after_consecutive_validated_frames():
             assert not ev_ft
         else:
             assert len(ev_ft) == 1 and ev_ft[0]["reattributed_from"] == "mobil"
-            assert ev_ft[0]["class_name"] == "truk/bus"
-    assert zc.total == 2 and zc.total_by_class["truk/bus"] == 2
+            assert ev_ft[0]["class_name"] == "truk"
+    assert zc.total == 2 and zc.total_by_class["truk"] == 2
     assert zc.total_by_class.get("mobil", 0) == 0
 
 
 def test_receding_truck_latched_permanent_through_far_zone():
     """Truck latched near bottom edge stays permanently in _truck_lock_latched
-    and counted as truk/bus even as perspective shrinks < 0.85x effective
+    and counted as truk even as perspective shrinks < 0.85x effective
     truck area and raw class flickers to CAR_CLS in the upper/far zone."""
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [500, 0], [500, 500], [0, 500]]))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 5: "truk/bus", 7: "truk/bus"},
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 5: "bus", 7: "truk"},
                      truck_min_area=12000.0)
     t = time.monotonic()
 
@@ -1019,7 +1022,7 @@ def test_receding_truck_latched_permanent_through_far_zone():
         d.data["perspective_truck"] = np.array([True], dtype=bool)
         ev = zc.update(d, now=t + k)
         if k == 1:
-            assert len(ev) == 1 and ev[0]["class_name"] == "truk/bus"
+            assert len(ev) == 1 and ev[0]["class_name"] == "truk"
     assert 1 in zc._truck_lock_latched
 
     # Frames 3..8: moves upward (dy < 0) through upper/far zone while shrinking
@@ -1034,15 +1037,15 @@ def test_receding_truck_latched_permanent_through_far_zone():
     assert not any(e.get("reattributed_from") for e in later), later
     assert 1 in zc._truck_lock_latched and 1 not in zc._car_lock_latched
     assert zc.total == 1
-    assert zc.total_by_class["truk/bus"] == 1
+    assert zc.total_by_class["truk"] == 1
     assert zc.total_by_class.get("mobil", 0) == 0
 
 
 def test_approaching_car_suv_single_frame_truck_glitch_stays_mobil():
-    """Approaching car/SUV with single-frame truk/bus glitches (or wide
+    """Approaching car/SUV with single-frame truk glitches (or wide
     horizontal car crop) stays locked as mobil."""
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [600, 0], [600, 600], [0, 600]]))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 5: "truk/bus", 7: "truk/bus"},
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 5: "bus", 7: "truk"},
                      truck_min_area=12000.0)
     t = time.monotonic()
 
@@ -1069,7 +1072,7 @@ def test_approaching_car_suv_single_frame_truck_glitch_stays_mobil():
 
     assert zc.total == 2
     assert zc.total_by_class["mobil"] == 2
-    assert zc.total_by_class.get("truk/bus", 0) == 0
+    assert zc.total_by_class.get("truk", 0) == 0
 
 
 def test_live_zone_polygon_update_hook_and_hot_reload_preserve_counts(monkeypatch, tmp_path):
@@ -1200,7 +1203,7 @@ def test_get_track_diagnostics_thread_safe_under_concurrent_updates():
     import threading
 
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [500, 0], [500, 500], [0, 500]], dtype=np.float32))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 3: "motor", 7: "truk/bus"}, min_displacement_px=0)
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 3: "motor", 7: "truk"}, min_displacement_px=0)
     errors = []
     stop = threading.Event()
 
@@ -1673,7 +1676,7 @@ def test_persistent_stationary_lock_prevents_double_count_across_long_occlusion(
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [600, 0], [600, 600], [0, 600]]))
     zc = ZoneCounter(
         [zone],
-        class_labels={2: "mobil", 7: "truk/bus"},
+        class_labels={2: "mobil", 7: "truk"},
         motion_mode="stop_and_go",
         stop_frames=4,
         ghost_ttl_frames=5,
@@ -1739,7 +1742,7 @@ def test_stop_and_go_cabin_rel_speed_and_deferred_suppression():
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [600, 0], [600, 600], [0, 600]]))
     zc = ZoneCounter(
         [zone],
-        class_labels={2: "mobil", 7: "truk/bus"},
+        class_labels={2: "mobil", 7: "truk"},
         motion_mode="stop_and_go",
         cabin_rel_speed_px=3.0,
         min_displacement_px=12.0,
@@ -1986,9 +1989,9 @@ def test_diagonal_zone_directions_enforced():
 
 
 def test_far_to_near_truck_and_car_promotion():
-    """Reclassified truck promotes to truk/bus and demoted_car promotes to mobil as tracks approach."""
+    """Reclassified truck promotes to truk and demoted_car promotes to mobil as tracks approach."""
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [600, 0], [600, 600], [0, 600]], dtype=np.float32))
-    zc = ZoneCounter([zone], class_labels={2: "mobil", 3: "motor", 5: "truk/bus", 7: "truk/bus"},
+    zc = ZoneCounter([zone], class_labels={2: "mobil", 3: "motor", 5: "bus", 7: "truk"},
                      truck_min_area=12000.0, dedup_cooldown_sec=0.0)
     t = time.monotonic()
 
@@ -2004,9 +2007,9 @@ def test_far_to_near_truck_and_car_promotion():
         d.data["perspective_truck"] = np.array([True], dtype=bool)
         evs_t += zc.update(d, now=t + 0.08 + k * 0.04)
     assert len(evs_t) == 1 and evs_t[0]["reattributed_from"] == "mobil"
-    assert evs_t[0]["class_name"] == "truk/bus"
+    assert evs_t[0]["class_name"] == "truk"
     assert zc.reattributed_count == 1
-    assert zc.total_by_class["truk/bus"] == 1 and zc.total_by_class["mobil"] == 0
+    assert zc.total_by_class["truk"] == 1 and zc.total_by_class["mobil"] == 0
 
     # Track 2: starts with 3 demoted_car MOTOR frames (must NOT latch motor inertia), then larger genuine CAR frames.
     for k in range(3):
@@ -2025,7 +2028,7 @@ def test_far_to_near_truck_and_car_promotion():
 def test_post_zone_near_field_reattribution():
     """Counted vehicle exiting zone into near field (>1.25x area within 30 frames) still reattributes."""
     zones = [{"name": "mid_zone", "direction": "down", "polygon": [[0, 100], [600, 100], [600, 300], [0, 300]]}]
-    zc = ZoneCounter(zones, class_labels={2: "mobil", 7: "truk/bus"},
+    zc = ZoneCounter(zones, class_labels={2: "mobil", 7: "truk"},
                      truck_min_area=12000.0, dedup_cooldown_sec=0.0)
     t = time.monotonic()
 
@@ -2041,7 +2044,7 @@ def test_post_zone_near_field_reattribution():
         d.data["perspective_truck"] = np.array([True], dtype=bool)
         evs_re += zc.update(d, now=t + 0.08 + k * 0.04)
     assert len(evs_re) == 1 and evs_re[0]["reattributed_from"] == "mobil"
-    assert evs_re[0]["class_name"] == "truk/bus"
+    assert evs_re[0]["class_name"] == "truk"
     assert zc.total == 1 and zc.reattributed_count == 1
     # Ghost must not be refreshed outside zones.
     assert zc._zone_ghost[0][1][1] <= 220.0
@@ -2052,7 +2055,7 @@ def test_truck_occlusion_extended_ghost_ttl():
     zone = sv.PolygonZone(polygon=np.array([[0, 0], [800, 0], [800, 600], [0, 600]], dtype=np.float32))
     zc = ZoneCounter(
         [zone],
-        class_labels={2: "mobil", 7: "truk/bus"},
+        class_labels={2: "mobil", 7: "truk"},
         ghost_ttl_frames=10,
         occlusion_ghost_ttl_mult=2.5,
         min_displacement_px=12.0,
@@ -2176,6 +2179,107 @@ def test_comoving_box_truck_cab_split_suppressed_py():
             now=t + f * 0.04,
         )
     assert zc.total == 1
+
+
+def test_nested_bus_inside_truck_suppressed_py():
+    """Pass B4 suppresses smaller nested BUS/TRUCK pair (both directions) when IoA >= 0.70 and area < 0.85x; keeps both when IoA < 0.70."""
+    assert BUS_CLS == 5 and TRUCK_ONLY_CLS == 7 and HEAVY_CLS == (5, 7)
+    assert is_heavy_cls(5) and is_heavy_cls(7) and not is_heavy_cls(2)
+
+    # Case 1: smaller bus nested inside larger truck (IoU = 0.25 < 0.65, IoA = 1.0 >= 0.70)
+    d1 = _dets([[100, 100, 300, 300], [150, 150, 250, 250]], [7, 5], conf=[0.8, 0.9])
+    kept1 = suppress_duplicates_and_nested(d1, duplicate_iou=0.65)
+    assert len(kept1) == 1 and list(kept1.class_id) == [7], kept1.class_id
+
+    # Case 2: reverse — smaller truck nested inside larger bus
+    d2 = _dets([[100, 100, 300, 300], [150, 150, 250, 250]], [5, 7], conf=[0.8, 0.9])
+    kept2 = suppress_duplicates_and_nested(d2, duplicate_iou=0.65)
+    assert len(kept2) == 1 and list(kept2.class_id) == [5], kept2.class_id
+
+    # Case 3: negative — partial side-by-side overlap (IoA < 0.70) keeps BOTH
+    d3 = _dets([[100, 100, 300, 300], [220, 120, 340, 260]], [7, 5], conf=[0.9, 0.85])
+    # inner=(220,120)-(340,260) area=120*140=16800, inter=(220,120)-(300,260)=80*140=11200 -> IoA=0.667 < 0.70
+    kept3 = suppress_duplicates_and_nested(d3, duplicate_iou=0.65)
+    assert len(kept3) == 2 and set(kept3.class_id.tolist()) == {5, 7}, kept3.class_id
+
+
+def test_bus_and_truck_separate_counts_and_no_pingpong_py():
+    """Bus and Truk count in separate buckets; one-time heavy flip requires streak >= 4 and blocks ping-pong."""
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [800, 0], [800, 600], [0, 600]], dtype=np.float32))
+    zc = ZoneCounter([zone], min_displacement_px=0.0, dedup_cooldown_sec=0.0, bus_truck_flip_frames=4)
+    assert zc.class_labels == {2: "mobil", 3: "motor", 5: "bus", 7: "truk"}
+    t = time.monotonic()
+
+    # Count bus (tid=1) and truck (tid=2) separately
+    zc.update(_dets([[50, 50, 200, 200], [400, 50, 560, 220]], [5, 7], tid=[1, 2]), now=t)
+    ev = zc.update(_dets([[55, 60, 205, 210], [405, 60, 565, 230]], [5, 7], tid=[1, 2]), now=t + 0.04)
+    assert len(ev) == 2
+    assert zc.total == 2
+    assert zc.total_by_class["bus"] == 1 and zc.total_by_class["truk"] == 1
+    assert zc.get_counts_by_direction()["Utama"] == {"motor": 0, "mobil": 0, "bus": 1, "truk": 1}
+
+    # 3 frames of truk on tid=1 (< bus_truck_flip_frames=4) must NOT flip bus -> truk
+    flips = []
+    for k in range(3):
+        flips += zc.update(_dets([[60, 70, 210, 220]], [7], conf=[0.99], tid=[1]), now=t + 0.1 + k * 0.04)
+    assert not flips and zc.total_by_class["bus"] == 1 and zc.total_by_class["truk"] == 1
+
+    # 4th consecutive truk frame DOES flip bus -> truk once
+    flips += zc.update(_dets([[60, 70, 210, 220]], [7], conf=[0.99], tid=[1]), now=t + 0.25)
+    assert len(flips) == 1 and flips[0]["reattributed_from"] == "bus" and flips[0]["class_name"] == "truk"
+    assert zc.total == 2
+    assert zc.total_by_class["bus"] == 0 and zc.total_by_class["truk"] == 2
+    assert zc.get_counts_by_direction()["Utama"] == {"motor": 0, "mobil": 0, "bus": 0, "truk": 2}
+
+    # Subsequent sustained bus run (8 frames) must NOT ping-pong back to bus
+    back = []
+    for k in range(8):
+        back += zc.update(_dets([[60, 70, 210, 220]], [5], conf=[0.99], tid=[1]), now=t + 0.4 + k * 0.04)
+    assert not back
+    assert zc.total_by_class["bus"] == 0 and zc.total_by_class["truk"] == 2
+
+
+def test_side_view_bus_aspect_promotes_heavy_py():
+    """Side-view bus (aspect=2.6 <= bus_promote_max_aspect=3.0) promotes heavy lock; same-aspect truck (2.6 > 2.0) does not."""
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [800, 0], [800, 600], [0, 600]], dtype=np.float32))
+    zc = ZoneCounter([zone], min_displacement_px=0.0, dedup_cooldown_sec=0.0, truck_min_area=12000.0)
+    t = time.monotonic()
+
+    # Bus box 260x100 = 26000 px2, aspect=2.6 <= 3.0 -> promotes to heavy lock after confirm frames
+    for k in range(5):
+        zc.update(_dets([[100, 200, 360, 300]], [5], conf=[0.9], tid=[1]), now=t + k * 0.04)
+    assert 1 in zc._truck_lock_latched
+    assert zc.total_by_class["bus"] == 1
+
+    # Truck box 260x100 = 26000 px2, aspect=2.6 > 2.0 -> does NOT promote to heavy lock
+    for k in range(5):
+        zc.update(_dets([[400, 200, 660, 300]], [7], conf=[0.9], tid=[2]), now=t + 1.0 + k * 0.04)
+    assert 2 not in zc._truck_lock_latched
+
+
+def test_ghost_handover_bus_to_truck_no_double_count_py():
+    """Bus counted as tid=1, occluded 2 frames, respawns as tid=2 reading truk: ghost handover prevents double count and preserves streak."""
+    zone = sv.PolygonZone(polygon=np.array([[0, 0], [800, 0], [800, 600], [0, 600]], dtype=np.float32))
+    zc = ZoneCounter([zone], min_displacement_px=0.0, min_track_frames=1,
+                     dedup_cooldown_sec=0.0, bus_truck_flip_frames=4)
+    t = time.monotonic()
+
+    ev = zc.update(_dets([[200, 200, 360, 320]], [5], conf=[0.9], tid=[1]), now=t)
+    assert len(ev) == 1 and ev[0]["class_name"] == "bus"
+    zc.update(_dets([[200, 210, 360, 330]], [5], conf=[0.9], tid=[1]), now=t + 0.04)
+    for k in (2, 3):
+        zc.update(sv.Detections.empty(), now=t + k * 0.04)
+
+    # Respawn as tid=2 reading truk (cls=7) near ghost -> handover, no double count
+    ev_after = []
+    for k in range(4):
+        ev_after += zc.update(_dets([[205, 220 + k * 5, 365, 340 + k * 5]], [7], conf=[0.99], tid=[2]),
+                              now=t + (4 + k) * 0.04)
+    assert zc.total == 1
+    assert zc.ghost_handovers == 1
+    assert len([e for e in ev_after if not e.get("reattributed_from")]) == 0
+    assert zc.total_by_class["truk"] == 1 and zc.total_by_class["bus"] == 0
+    assert 2 in zc._heavy_reattrib_flipped
 
 
 if __name__ == "__main__":

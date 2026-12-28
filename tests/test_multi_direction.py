@@ -102,7 +102,7 @@ def test_zone_counter_overlapping_opposite_directions_no_double_count():
     ]
     zc = ZoneCounter(
         zones,
-        class_labels={2: "mobil", 3: "motor", 5: "truk/bus", 7: "truk/bus"},
+        class_labels={2: "mobil", 3: "motor", 5: "bus", 7: "truk"},
         min_displacement_px=20.0,
         dedup_cooldown_sec=0.0,
         min_track_frames=2,
@@ -131,17 +131,17 @@ def test_zone_counter_overlapping_opposite_directions_no_double_count():
     assert zc.suppressed_direction == 1
 
     assert zc.total == 2
-    assert dict(zc.total_by_class) == {"truk/bus": 1, "motor": 1}
+    assert dict(zc.total_by_class) == {"truk": 1, "motor": 1}
     assert zc.get_counts_by_direction() == {
-        "Arah ke Alun-Alun": {"motor": 0, "mobil": 0, "truk": 1},
-        "Arah ke Sokaraja": {"motor": 1, "mobil": 0, "truk": 0},
+        "Arah ke Alun-Alun": {"motor": 0, "mobil": 0, "bus": 0, "truk": 1},
+        "Arah ke Sokaraja": {"motor": 1, "mobil": 0, "bus": 0, "truk": 0},
     }
 
     # Re-attribution mid-zone (truck -> car) updates counts_by_direction atomically without changing total
     re = zc._reattribute(0, 1, 2, 0.9, 270.0, 270.0, t + 0.3)
     assert re is not None
     assert zc.total == 2
-    assert zc.get_counts_by_direction()["Arah ke Alun-Alun"] == {"motor": 0, "mobil": 1, "truk": 0}
+    assert zc.get_counts_by_direction()["Arah ke Alun-Alun"] == {"motor": 0, "mobil": 1, "bus": 0, "truk": 0}
 
     # Overlay rendering (both ZoneCounter.draw_zones and Renderer.draw) succeeds
     frame = np.zeros((600, 600, 3), dtype=np.uint8)
@@ -350,7 +350,7 @@ def test_still_escape_hatch_uses_last_valid_direction():
             {"id": "z_up", "name": "Arah ke Sokaraja", "direction": "up", "points": poly},
             {"id": "z_down", "name": "Arah ke Alun-Alun", "direction": "down", "points": poly},
         ],
-        class_labels={2: "mobil", 3: "motor", 7: "truk/bus"},
+        class_labels={2: "mobil", 3: "motor", 5: "bus", 7: "truk"},
         min_displacement_px=30.0,
         still_count_frames=3,
         still_min_conf=0.35,
@@ -370,8 +370,8 @@ def test_still_escape_hatch_uses_last_valid_direction():
     assert len(ev) == 1
     assert ev[0]["zone_name"] == "Arah ke Alun-Alun"
     assert zc.get_counts_by_direction() == {
-        "Arah ke Sokaraja": {"motor": 0, "mobil": 0, "truk": 0},
-        "Arah ke Alun-Alun": {"motor": 0, "mobil": 1, "truk": 0},
+        "Arah ke Sokaraja": {"motor": 0, "mobil": 0, "bus": 0, "truk": 0},
+        "Arah ke Alun-Alun": {"motor": 0, "mobil": 1, "bus": 0, "truk": 0},
     }
 
 
@@ -380,7 +380,7 @@ def test_truck_boxes_reuse_preserves_cabin_suppression_and_truck_count():
     poly = [[0, 0], [800, 0], [800, 600], [0, 600]]
     zc = ZoneCounter(
         [{"name": "Utama", "direction": "all", "points": poly}],
-        class_labels={2: "mobil", 3: "motor", 5: "truk/bus", 7: "truk/bus"},
+        class_labels={2: "mobil", 3: "motor", 5: "bus", 7: "truk"},
         min_displacement_px=0.0,
         dedup_cooldown_sec=0.0,
         min_track_frames=1,
@@ -401,7 +401,7 @@ def test_truck_boxes_reuse_preserves_cabin_suppression_and_truck_count():
     assert len(ev) == 2
     assert zc.suppressed_cabin == 1
     assert zc.total == 2
-    assert dict(zc.total_by_class) == {"truk/bus": 1, "mobil": 1}
+    assert dict(zc.total_by_class) == {"truk": 1, "mobil": 1}
 
 
 def test_detector_single_tensor_transfer_and_polygon_bounds_cache(monkeypatch):

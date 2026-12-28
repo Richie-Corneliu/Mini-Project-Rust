@@ -18,8 +18,8 @@ except ImportError:
 CLASS_INFO = {
     2: ("mobil", (0, 208, 255)),     # kuning (#FFD000)
     3: ("motor", (64, 230, 0)),      # hijau (#00E640)
-    5: ("truk/bus", (26, 26, 255)),  # merah (#FF1A1A)
-    7: ("truk/bus", (26, 26, 255)),  # merah (#FF1A1A)
+    5: ("bus", (235, 99, 37)),       # biru (#2563EB)
+    7: ("truk", (26, 26, 255)),      # merah (#FF1A1A)
 }
 
 DIAG_ENV = "ATCS_DIAGNOSTICS"
@@ -74,13 +74,14 @@ def _draw_zone_label(frame: np.ndarray, pts: np.ndarray, label: str, bgr: Tuple[
 _HUD_LOCK = threading.Lock()
 _HUD_FONT_CACHE: Dict[float, Optional[tuple]] = {}
 _HUD_GLASS_CACHE: Dict[Tuple[int, int, int, int], dict] = {}
-_HUD_TEXT_CACHE: Dict[Tuple[int, int, int, int, int, int], Optional[Tuple[np.ndarray, np.ndarray]]] = {}
+_HUD_TEXT_CACHE: Dict[Tuple[int, int, int, int, int, int, int], Optional[Tuple[np.ndarray, np.ndarray]]] = {}
 _HUD_TEXT_CACHE_MAX = 64
 
 _HUD_DOT_COLORS_RGB = (
-    ("motor", "Motor", (0, 230, 64)),       # #00E640
-    ("mobil", "Mobil", (255, 208, 0)),      # #FFD000
-    ("truk/bus", "Truk/Bus", (255, 26, 26)), # #FF1A1A
+    ("motor", "Motor", (0, 230, 64)),    # #00E640
+    ("mobil", "Mobil", (255, 208, 0)),   # #FFD000
+    ("bus", "Bus", (37, 99, 235)),       # #2563EB
+    ("truk", "Truk", (255, 26, 26)),     # #FF1A1A
 )
 
 
@@ -123,12 +124,12 @@ def _get_hud_fonts(scale: float) -> Optional[tuple]:
 
 def _hud_layout(card_w: int, card_h: int) -> dict:
     sx = card_w / 216.0
-    sy = card_h / 134.0
+    sy = card_h / 160.0
     pad_x = max(8, int(round(15 * sx)))
     top_y = max(6, int(round(11 * sy)))
     sep_y = max(24, int(round(41 * sy)))
-    row_start_y = sep_y + max(7, int(round(11 * sy)))
-    row_gap = max(14, int(round(26 * sy)))
+    row_start_y = sep_y + max(6, int(round(11 * sy)))
+    row_gap = max(13, int(round(25 * sy)))
     dot_r = max(3, int(round(4 * min(sx, sy))))
     return {
         "scale": min(sx, sy),
@@ -234,10 +235,10 @@ def _get_glass_assets(card_w: int, card_h: int, radius: int, shadow_pad: int) ->
 
 def _get_text_overlay(
     card_w: int, card_h: int,
-    total_val: int, motor: int, mobil: int, truk: int,
+    total_val: int, motor: int, mobil: int, bus: int, truk: int,
     assets: dict,
 ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-    key = (card_w, card_h, total_val, motor, mobil, truk)
+    key = (card_w, card_h, total_val, motor, mobil, bus, truk)
     with _HUD_LOCK:
         if key in _HUD_TEXT_CACHE:
             return _HUD_TEXT_CACHE[key]
@@ -262,8 +263,8 @@ def _get_text_overlay(
     tw = bbox[2] - bbox[0]
     tdraw.text((max(pad_x + 48, right_x - tw), top_y - 2), total_str, font=f_total, fill=(248, 250, 252, 255))
 
-    # 3 class rows
-    vals = (motor, mobil, truk)
+    # 4 class rows
+    vals = (motor, mobil, bus, truk)
     label_x = pad_x + layout["dot_r"] * 2 + 8
     for idx, (_, label_text, _) in enumerate(_HUD_DOT_COLORS_RGB):
         ry = layout["row_start_y"] + idx * layout["row_gap"]
@@ -302,11 +303,12 @@ def draw_hud(frame: np.ndarray, counts: Dict[str, int]) -> np.ndarray:
 
     motor = int((counts or {}).get("motor", 0))
     mobil = int((counts or {}).get("mobil", 0))
-    truk = int((counts or {}).get("truk/bus", (counts or {}).get("truk", 0)))
+    bus = int((counts or {}).get("bus", 0))
+    truk = int((counts or {}).get("truk", (counts or {}).get("truk/bus", 0)))
     total_val = sum(int(v) for v in (counts or {}).values()) if counts else 0
 
     card_w = min(216, fw - 8)
-    card_h = min(134, fh - 8)
+    card_h = min(160, fh - 8)
     if card_w < 80 or card_h < 40:
         return frame
     x1 = max(0, min(16, fw - card_w))
@@ -342,7 +344,7 @@ def draw_hud(frame: np.ndarray, counts: Dict[str, int]) -> np.ndarray:
     blurred_small = cv2.GaussianBlur(small, (7, 7), 0)
     blurred = cv2.resize(blurred_small, (card_w, card_h), interpolation=cv2.INTER_LINEAR)
 
-    text_ov = _get_text_overlay(card_w, card_h, total_val, motor, mobil, truk, assets)
+    text_ov = _get_text_overlay(card_w, card_h, total_val, motor, mobil, bus, truk, assets)
     if text_ov is not None:
         comp_premul_u8, comp_inv_u8 = text_ov
     else:
@@ -360,7 +362,7 @@ def draw_hud(frame: np.ndarray, counts: Dict[str, int]) -> np.ndarray:
                     cv2.FONT_HERSHEY_SIMPLEX, 0.58, (248, 250, 252), 2, cv2.LINE_AA)
         for idx, (_, label_text, rgb) in enumerate(_HUD_DOT_COLORS_RGB):
             ry = y1 + layout["row_start_y"] + idx * layout["row_gap"] + 12
-            val = (motor, mobil, truk)[idx]
+            val = (motor, mobil, bus, truk)[idx]
             cv2.circle(frame, (pad_x + 4, ry - 4), 4, (rgb[2], rgb[1], rgb[0]), -1)
             cv2.putText(frame, f"{label_text}: {val:,}", (pad_x + 14, ry),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.48, (226, 232, 240), 1, cv2.LINE_AA)
@@ -479,7 +481,7 @@ class Renderer:
                 ty2 = max(th + baseline + 4, y1)
                 ty1 = ty2 - th - baseline - 4
                 cv2.rectangle(frame, (x1, ty1), (x1 + tw + 6, ty2), color, -1)
-                txt_col = (255, 255, 255) if lbl == "truk/bus" else (26, 17, 11)
+                txt_col = (255, 255, 255) if lbl in ("bus", "truk", "truk/bus") else (26, 17, 11)
                 cv2.putText(frame, text, (x1 + 3, ty2 - baseline - 2),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.45, txt_col, 1, cv2.LINE_AA)
                 cv2.circle(frame, tuple(cents[i]), 3, (0, 255, 255), -1)

@@ -23,13 +23,23 @@ CLASS_PRIORITY = {2: 2, 5: 2, 7: 2, 3: 1}
 # (detector.truck_min_area, per-node override in nodes.yaml).
 CAR_CLS = 2
 MOTOR_CLS = 3
-TRUCK_CLS = (5, 7)
+BUS_CLS = 5
+TRUCK_ONLY_CLS = 7
+HEAVY_CLS = (5, 7)
+TRUCK_CLS = HEAVY_CLS  # compatibility alias
 DEFAULT_TRUCK_MIN_AREA = 12000
 DEFAULT_TRUCK_MIN_HEIGHT_RATIO = 0.070
 DEFAULT_CAR_MIN_AREA = 3000
+DEFAULT_BUS_MIN_AREA_RATIO = 0.75
+DEFAULT_BUS_MIN_HEIGHT_RATIO_MULT = 0.85
+DEFAULT_BUS_DEMOTE_CONF = 0.70
 DEFAULT_SCALE_FAR = 0.42
 DEFAULT_SCALE_NEAR = 1.95
 MIN_PERSPECTIVE_SPAN_PX = 40.0
+
+
+def is_heavy_cls(cls_id: int) -> bool:
+    return int(cls_id) in HEAVY_CLS
 
 
 def perspective_linear_scale_for_y(
@@ -130,9 +140,12 @@ def _extract_polygon_y_bounds(polygons: Optional[Sequence]) -> Tuple[Optional[fl
 
 def reclassify_small_trucks(dets: sv.Detections,
                             truck_min_area: Union[float, np.ndarray],
-                            truck_classes: Sequence[int] = TRUCK_CLS,
+                            truck_classes: Sequence[int] = HEAVY_CLS,
                             car_class: int = CAR_CLS,
-                            truck_min_height: Union[float, np.ndarray] = 0.0) -> sv.Detections:
+                            truck_min_height: Union[float, np.ndarray] = 0.0,
+                            bus_min_area: Optional[Union[float, np.ndarray]] = None,
+                            bus_min_height: Optional[Union[float, np.ndarray]] = None,
+                            bus_demote_conf: float = DEFAULT_BUS_DEMOTE_CONF) -> sv.Detections:
     """Demote truck/bus boxes below `truck_min_area` px^2 or `truck_min_height` px to car.
 
     One vectorised pass over the final post-NMS boxes (no per-box Python loop),
@@ -146,19 +159,36 @@ def reclassify_small_trucks(dets: sv.Detections,
     """
     thr = np.asarray(truck_min_area, dtype=float)
     h_thr = np.asarray(truck_min_height, dtype=float)
-    if dets.class_id is None or len(dets) == 0 or (np.all(thr <= 0) and np.all(h_thr <= 0)):
+    bus_thr = (
+        DEFAULT_BUS_MIN_AREA_RATIO * thr
+        if bus_min_area is None else np.asarray(bus_min_area, dtype=float)
+    )
+    bus_h_thr = (
+        DEFAULT_BUS_MIN_HEIGHT_RATIO_MULT * h_thr
+        if bus_min_height is None else np.asarray(bus_min_height, dtype=float)
+    )
+    if (
+        dets.class_id is None
+        or len(dets) == 0
+        or (
+            np.all(thr <= 0)
+            and np.all(h_thr <= 0)
+            and np.all(bus_thr <= 0)
+            and np.all(bus_h_thr <= 0)
+        )
+    ):
         return dets
     xyxy = dets.xyxy
     areas = (xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1])
     heights = xyxy[:, 3] - xyxy[:, 1]
     area_fail = (thr > 0) & (areas < thr)
     height_fail = (h_thr > 0) & (heights < h_thr)
-    is_bus = dets.class_id == 5
-    bus_area_fail = (thr > 0) & (areas < 0.75 * thr)
-    bus_h_fail = (h_thr > 0) & (heights < 0.85 * h_thr)
+    is_bus = dets.class_id == BUS_CLS
+    bus_area_fail = (bus_thr > 0) & (areas < bus_thr)
+    bus_h_fail = (bus_h_thr > 0) & (heights < bus_h_thr)
     confs = dets.confidence
     if confs is not None and len(confs) == len(dets):
-        bus_conf_ok = confs < 0.70
+        bus_conf_ok = confs < float(bus_demote_conf)
     else:
         bus_conf_ok = np.ones(len(dets), dtype=bool)
     is_other_truck = np.isin(dets.class_id, truck_classes) & ~is_bus
@@ -166,6 +196,8 @@ def reclassify_small_trucks(dets: sv.Detections,
         is_other_truck & (area_fail | height_fail)
     )
     if demote.any():
+        if "raw_class_id" not in dets.data:
+            dets.data["raw_class_id"] = dets.class_id.copy()
         cls = dets.class_id.copy()
         cls[demote] = car_class
         dets.class_id = cls
@@ -216,14 +248,69 @@ def reclassify_small_cars(dets: sv.Detections,
 def apply_size_heuristics(dets: sv.Detections,
                           truck_min_area: Union[float, np.ndarray],
                           car_min_area: Union[float, np.ndarray],
-                          truck_min_height: Union[float, np.ndarray] = 0.0) -> sv.Detections:
+                          truck_min_height: Union[float, np.ndarray] = 0.0,
+                          bus_min_area: Optional[Union[float, np.ndarray]] = None,
+                          bus_min_height: Optional[Union[float, np.ndarray]] = None,
+                          bus_demote_conf: float = DEFAULT_BUS_DEMOTE_CONF) -> sv.Detections:
     """Both tier demotions in one call. Car sweep first so a truck demoted to
     car by the second sweep lands on car (its final class) and is never
     re-demoted to motorcycle by the car threshold."""
     if dets.class_id is not None and len(dets) > 0 and "raw_class_id" not in dets.data:
         dets.data["raw_class_id"] = dets.class_id.copy()
     dets = reclassify_small_cars(dets, car_min_area)
-    return reclassify_small_trucks(dets, truck_min_area, truck_min_height=truck_min_height)
+    return reclassify_small_trucks(
+        dets,
+        truck_min_area,
+        truck_min_height=truck_min_height,
+        bus_min_area=bus_min_area,
+        bus_min_height=bus_min_height,
+        bus_demote_conf=bus_demote_conf,
+    )
+
+
+def _box_ioa(inner: np.ndarray, outer: np.ndarray) -> float:
+    ix1 = max(float(inner[0]), float(outer[0]))
+    iy1 = max(float(inner[1]), float(outer[1]))
+    ix2 = min(float(inner[2]), float(outer[2]))
+    iy2 = min(float(inner[3]), float(outer[3]))
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_inner = max(0.0, float(inner[2] - inner[0])) * max(0.0, float(inner[3] - inner[1]))
+    return inter / max(area_inner, 1e-6)
+
+
+def suppress_duplicates_and_nested(dets: sv.Detections,
+                                   duplicate_iou: float = 0.65) -> sv.Detections:
+    """Cross-class NMS plus Pass B4 nested BUS <-> TRUCK suppression."""
+    if dets is None or len(dets) <= 1 or dets.class_id is None:
+        return dets
+    dets = cross_class_nms(dets, duplicate_iou)
+    n = len(dets)
+    if n <= 1:
+        return dets
+    xyxy = dets.xyxy
+    cls = dets.class_id
+    areas = np.maximum(0.0, xyxy[:, 2] - xyxy[:, 0]) * np.maximum(0.0, xyxy[:, 3] - xyxy[:, 1])
+    keep = np.ones(n, dtype=bool)
+    # Pass B4: Nested BUS <-> TRUCK suppression
+    for i in range(n):
+        if not keep[i] or not is_heavy_cls(int(cls[i])):
+            continue
+        for j in range(i + 1, n):
+            if not keep[j] or not is_heavy_cls(int(cls[j])) or int(cls[i]) == int(cls[j]):
+                continue
+            if areas[i] < areas[j]:
+                smaller, larger = i, j
+            elif areas[j] < areas[i]:
+                smaller, larger = j, i
+            else:
+                continue
+            if areas[smaller] < 0.85 * areas[larger] and _box_ioa(xyxy[smaller], xyxy[larger]) >= 0.70:
+                keep[smaller] = False
+                if smaller == i:
+                    break
+    return dets[keep]
 
 
 def cross_class_nms(dets: sv.Detections,
@@ -543,6 +630,9 @@ class Detector:
                  truck_min_area: float = DEFAULT_TRUCK_MIN_AREA,
                  car_min_area: float = DEFAULT_CAR_MIN_AREA,
                  truck_min_height_ratio: float = DEFAULT_TRUCK_MIN_HEIGHT_RATIO,
+                 bus_min_area: Optional[float] = None,
+                 bus_min_height_ratio: Optional[float] = None,
+                 bus_demote_conf: float = DEFAULT_BUS_DEMOTE_CONF,
                  perspective_scaling: bool = True,
                  y_ref_far: Optional[float] = None,
                  y_ref_mid: Optional[float] = None,
@@ -569,6 +659,11 @@ class Detector:
         self.truck_min_area = float(truck_min_area)
         self.car_min_area = float(car_min_area)
         self.truck_min_height_ratio = max(0.0, float(truck_min_height_ratio))
+        self.bus_min_area = None if bus_min_area is None else float(bus_min_area)
+        self.bus_min_height_ratio = (
+            None if bus_min_height_ratio is None else max(0.0, float(bus_min_height_ratio))
+        )
+        self.bus_demote_conf = float(bus_demote_conf)
         self.perspective_scaling = bool(perspective_scaling)
         self.y_ref_far = None if y_ref_far is None else float(y_ref_far)
         self.y_ref_near = None if y_ref_near is None else float(y_ref_near)
@@ -699,6 +794,9 @@ class Detector:
         scale_far: Optional[float] = None,
         scale_near: Optional[float] = None,
         truck_min_height_ratio: Optional[float] = None,
+        bus_min_area: Optional[float] = None,
+        bus_min_height_ratio: Optional[float] = None,
+        bus_demote_conf: Optional[float] = None,
         frame_height: Optional[int] = None,
     ) -> sv.Detections:
         if dets.class_id is None or len(dets) == 0:
@@ -712,7 +810,24 @@ class Detector:
             if truck_min_height_ratio is None else max(0.0, float(truck_min_height_ratio))
         )
         base_truck_h = (float(frame_height) * h_ratio) if (frame_height and h_ratio > 0) else 0.0
-        if base_truck <= 0 and base_car <= 0 and base_truck_h <= 0:
+        raw_bus_area = getattr(self, "bus_min_area", None) if bus_min_area is None else float(bus_min_area)
+        base_bus_area = (
+            base_truck * DEFAULT_BUS_MIN_AREA_RATIO if raw_bus_area is None else float(raw_bus_area)
+        )
+        raw_bus_h_ratio = (
+            getattr(self, "bus_min_height_ratio", None)
+            if bus_min_height_ratio is None else max(0.0, float(bus_min_height_ratio))
+        )
+        eff_bus_h_ratio = (
+            h_ratio * DEFAULT_BUS_MIN_HEIGHT_RATIO_MULT
+            if raw_bus_h_ratio is None else max(0.0, float(raw_bus_h_ratio))
+        )
+        base_bus_h = (float(frame_height) * eff_bus_h_ratio) if (frame_height and eff_bus_h_ratio > 0) else 0.0
+        b_demote_conf = (
+            getattr(self, "bus_demote_conf", DEFAULT_BUS_DEMOTE_CONF)
+            if bus_demote_conf is None else float(bus_demote_conf)
+        )
+        if base_truck <= 0 and base_car <= 0 and base_truck_h <= 0 and base_bus_area <= 0 and base_bus_h <= 0:
             return dets
         if polygons is not None:
             pkey = _polygons_cache_key(polygons)
@@ -757,17 +872,24 @@ class Detector:
             area_scales = lin_scales
         eff_truck_areas = base_truck * area_scales
         eff_truck_heights = base_truck_h * lin_scales
+        eff_bus_areas = base_bus_area * area_scales
+        eff_bus_heights = base_bus_h * lin_scales
         out = apply_size_heuristics(
             dets,
             eff_truck_areas,
             base_car * area_scales,
             truck_min_height=eff_truck_heights,
+            bus_min_area=eff_bus_areas,
+            bus_min_height=eff_bus_heights,
+            bus_demote_conf=b_demote_conf,
         )
         if out.class_id is not None and len(out):
             out.data["effective_truck_min_area"] = eff_truck_areas.astype(np.float32)
             out.data["effective_truck_min_height"] = eff_truck_heights.astype(np.float32)
+            out.data["effective_bus_min_area"] = eff_bus_areas.astype(np.float32)
+            out.data["effective_bus_min_height"] = eff_bus_heights.astype(np.float32)
             if persp_active:
-                out.data["perspective_truck"] = np.isin(out.class_id, TRUCK_CLS)
+                out.data["perspective_truck"] = np.isin(out.class_id, HEAVY_CLS)
         return out
 
     def _result_to_raw_detections(self, r) -> sv.Detections:
@@ -875,6 +997,9 @@ class Detector:
                     scale_far: Optional[float] = None,
                     scale_near: Optional[float] = None,
                     truck_min_height_ratio: Optional[float] = None,
+                    bus_min_area: Optional[float] = None,
+                    bus_min_height_ratio: Optional[float] = None,
+                    bus_demote_conf: Optional[float] = None,
                     frame: Optional[np.ndarray] = None,
                     _update_lighting: bool = True) -> sv.Detections:
         """Run CPU cross-class NMS, perspective/size heuristics, and night glare filter."""
@@ -885,7 +1010,7 @@ class Detector:
             self.last_glare_dropped = 0
             return sv.Detections.empty() if dets is None else dets
         if dets.class_id is not None:
-            dets = cross_class_nms(dets, self.duplicate_iou)
+            dets = suppress_duplicates_and_nested(dets, self.duplicate_iou)
         dets = self._apply_size_heuristics(
             dets,
             truck_min_area=truck_min_area,
@@ -898,6 +1023,9 @@ class Detector:
             scale_far=scale_far,
             scale_near=scale_near,
             truck_min_height_ratio=truck_min_height_ratio,
+            bus_min_area=bus_min_area,
+            bus_min_height_ratio=bus_min_height_ratio,
+            bus_demote_conf=bus_demote_conf,
             frame_height=frame_height,
         )
         if (frame is not None and lighting is not None and lighting.is_night
@@ -918,7 +1046,10 @@ class Detector:
                y_ref_near: Optional[float] = None,
                scale_far: Optional[float] = None,
                scale_near: Optional[float] = None,
-               truck_min_height_ratio: Optional[float] = None) -> sv.Detections:
+               truck_min_height_ratio: Optional[float] = None,
+               bus_min_area: Optional[float] = None,
+               bus_min_height_ratio: Optional[float] = None,
+               bus_demote_conf: Optional[float] = None) -> sv.Detections:
         lighting = getattr(self, "lighting", None)
         if frame is not None and lighting is not None:
             lighting.update(frame)
@@ -936,6 +1067,9 @@ class Detector:
             scale_far=scale_far,
             scale_near=scale_near,
             truck_min_height_ratio=truck_min_height_ratio,
+            bus_min_area=bus_min_area,
+            bus_min_height_ratio=bus_min_height_ratio,
+            bus_demote_conf=bus_demote_conf,
             frame=frame,
             _update_lighting=False,
         )

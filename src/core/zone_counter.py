@@ -55,11 +55,17 @@ import numpy as np
 import supervision as sv
 
 from .detector import (
+    BUS_CLS,
+    DEFAULT_BUS_MIN_AREA_RATIO,
+    DEFAULT_BUS_MIN_HEIGHT_RATIO_MULT,
     DEFAULT_SCALE_FAR,
     DEFAULT_SCALE_NEAR,
     DEFAULT_TRUCK_MIN_HEIGHT_RATIO,
+    HEAVY_CLS,
+    TRUCK_ONLY_CLS,
     _extract_polygon_y_bounds,
     centroids,
+    is_heavy_cls,
     perspective_linear_scale_for_y,
     perspective_scale_for_y,
 )
@@ -67,6 +73,11 @@ from .detector import (
 
 ZONE_COLOR_PALETTE: Tuple[str, ...] = ("#22c55e", "#38bdf8", "#eab308", "#f97316")
 LEGACY_DEFAULT_COLOR: str = "#eab308"
+HEAVY_LABELS = frozenset({"bus", "truk", "truk/bus"})
+
+
+def is_heavy_label(label: str) -> bool:
+    return label in HEAVY_LABELS
 
 
 def _hex_to_bgr(color: Optional[str], default: Tuple[int, int, int] = (250, 206, 135)) -> Tuple[int, int, int]:
@@ -87,7 +98,11 @@ def _hex_to_bgr(color: Optional[str], default: Tuple[int, int, int] = (250, 206,
 
 
 def _dir_bucket_key(label: str) -> str:
-    return "truk" if label == "truk/bus" or label.startswith("truk") else label
+    if label == "bus":
+        return "bus"
+    if label == "truk" or label == "truk/bus" or label.startswith("truk"):
+        return "truk"
+    return label
 
 
 def _parse_zone_entry(
@@ -281,7 +296,9 @@ class ZoneCounter:
     STABLE_CONF = 0.35   # current-frame conf floor for that trust
     CAR_CLS = 2          # COCO id for car
     MOTOR_CLS = 3        # COCO id for motorcycle
-    TRUCK_CLS = (5, 7)   # COCO bus + truck
+    BUS_CLS = BUS_CLS    # COCO id for bus
+    TRUCK_ONLY_CLS = TRUCK_ONLY_CLS  # COCO id for truck
+    TRUCK_CLS = HEAVY_CLS  # COCO bus + truck (heavy classes)
     MOTOR_LOCK_FRAMES = 3   # motor sightings that lock a track's class
     MOTOR_FLIP_FRAMES = 4   # car run <= this stays a flicker under the lock
     CAR_LOCK_FRAMES = 3     # car sightings that lock a track's class
@@ -297,6 +314,8 @@ class ZoneCounter:
     RECENT_TRACK_IOU = 0.35
     TRUCK_MIN_AREA = 12000.0
     TRUCK_PROMOTE_MAX_ASPECT = 2.0
+    BUS_PROMOTE_MAX_ASPECT = 3.0
+    BUS_TRUCK_FLIP_FRAMES = 4
     TRUCK_CONFIRM_FRAMES = 5
     TRUCK_FAST_TRACK_FRAMES = 2
     MAX_STATIONARY_LOCKS_PER_ZONE = 256
@@ -325,6 +344,11 @@ class ZoneCounter:
                  truck_promote_max_aspect: float = TRUCK_PROMOTE_MAX_ASPECT,
                  truck_confirm_frames: int = TRUCK_CONFIRM_FRAMES,
                  truck_min_height_ratio: float = DEFAULT_TRUCK_MIN_HEIGHT_RATIO,
+                 bus_min_area: Optional[float] = None,
+                 bus_promote_area: Optional[float] = None,
+                 bus_promote_max_aspect: float = BUS_PROMOTE_MAX_ASPECT,
+                 bus_min_height_ratio: Optional[float] = None,
+                 bus_truck_flip_frames: int = BUS_TRUCK_FLIP_FRAMES,
                  scale_far: float = DEFAULT_SCALE_FAR,
                  scale_near: float = DEFAULT_SCALE_NEAR,
                  y_ref_far: Optional[float] = None,
@@ -362,7 +386,7 @@ class ZoneCounter:
             self.zone_meta.append(meta)
             self._zone_allowed_directions.append(ad)
             self._zone_flow_max_angle_deg.append(ang)
-        self.class_labels = class_labels or {}
+        self.class_labels = class_labels or {2: "mobil", 3: "motor", 5: "bus", 7: "truk"}
         self.dedup_cooldown = float(dedup_cooldown_sec)
         self.dedup_r2 = float(dedup_radius_px) ** 2
         self._min_disp_px = float(min_displacement_px)
@@ -430,6 +454,13 @@ class ZoneCounter:
         self.truck_promote_max_aspect = float(truck_promote_max_aspect)
         self.truck_confirm_frames = max(1, int(truck_confirm_frames))
         self.truck_min_height_ratio = max(0.0, float(truck_min_height_ratio))
+        self.bus_min_area = None if bus_min_area is None else float(bus_min_area)
+        self.bus_promote_area = None if bus_promote_area is None else float(bus_promote_area)
+        self.bus_promote_max_aspect = float(bus_promote_max_aspect)
+        self.bus_min_height_ratio = (
+            None if bus_min_height_ratio is None else max(0.0, float(bus_min_height_ratio))
+        )
+        self.bus_truck_flip_frames = max(1, int(bus_truck_flip_frames))
         self.scale_far = float(scale_far)
         self.scale_near = float(scale_near)
         self._explicit_y_ref_far = None if y_ref_far is None else float(y_ref_far)
@@ -451,7 +482,7 @@ class ZoneCounter:
         self.suppressed_direction = 0
         self.total_by_class = defaultdict(int)
         self.counts_by_direction: Dict[str, Dict[str, int]] = {
-            m["name"]: {"motor": 0, "mobil": 0, "truk": 0}
+            m["name"]: {"motor": 0, "mobil": 0, "bus": 0, "truk": 0}
             for m in self.zone_meta
         }
         self._counted_track_zone: Dict[int, int] = {}
@@ -474,7 +505,9 @@ class ZoneCounter:
         self._consec_fast_truck = {}    # tid -> consecutive fast-track TRUCK_CLS frames
         self._peak_truck_area = {}      # tid -> max bbox area seen under TRUCK_CLS
         self._last_area = {}            # tid -> most recent bbox area
-        self._last_truck_cls = {}       # tid -> most recent COCO truck/bus class id (5 or 7)
+        self._last_truck_cls = {}       # tid -> most recent COCO heavy class id (5 or 7)
+        self._heavy_subclass_streak: Dict[int, Tuple[int, int]] = {}  # tid -> (cls_id, consecutive_frames)
+        self._heavy_reattrib_flipped: set = set()  # tids that already performed one-time bus <-> truk flip
         self._prev = {}        # tid -> last centroid, for jump-over-edge sweep
         self._vel = {}         # tid -> (vx, vy) px/frame last observed velocity
         self._vel_sec: Dict[int, Tuple[float, float]] = {}  # tid -> (vx, vy) px/sec
@@ -545,6 +578,31 @@ class ZoneCounter:
             votes[cls][1] += 1
         return max(votes, key=lambda c: (votes[c][0], votes[c][1]))
 
+    def _resolve_heavy_subclass(self, tid: int, fallback: int) -> int:
+        """Weighted vote over heavy classes (5/7) in class_hist[tid]; tie-break count -> fallback."""
+        default_cls = fallback if is_heavy_cls(fallback) else self.TRUCK_ONLY_CLS
+        h = self.class_hist.get(tid)
+        if not h:
+            return default_cls
+        heavy_entries = [e for e in h if is_heavy_cls(e[0])]
+        if not heavy_entries:
+            return default_cls
+        max_area = max(max((e[2] for e in heavy_entries), default=0.0), 1.0)
+        scores = {self.BUS_CLS: [0.0, 0], self.TRUCK_ONLY_CLS: [0.0, 0]}
+        for cls, conf, area, _ in heavy_entries:
+            scale_w = min(1.0, max(0.35, math.sqrt(max(0.0, area) / max_area)))
+            w = max(0.0, float(conf)) * scale_w
+            key = self.BUS_CLS if cls == self.BUS_CLS else self.TRUCK_ONLY_CLS
+            scores[key][0] += w
+            scores[key][1] += 1
+        bus_s = tuple(scores[self.BUS_CLS])
+        truk_s = tuple(scores[self.TRUCK_ONLY_CLS])
+        if bus_s > truk_s:
+            return self.BUS_CLS
+        if truk_s > bus_s:
+            return self.TRUCK_ONLY_CLS
+        return default_cls
+
     def _resolved_class(self, tid: int, fallback: int) -> int:
         """Vote with motorcycle/car turn inertia applied."""
         h = self.class_hist.get(tid)
@@ -559,7 +617,7 @@ class ZoneCounter:
                 and self._longest_non_run(h, self.MOTOR_CLS, ignore_demoted=True) <= self.motor_flip_frames):
             return self.MOTOR_CLS
         if tid in self._truck_lock_latched:
-            return self._last_truck_cls.get(tid, 7)
+            return self._resolve_heavy_subclass(tid, self._last_truck_cls.get(tid, self.TRUCK_ONLY_CLS))
         fc = self._first_cls.get(tid, ())
         if vote in self.TRUCK_CLS and (
             self._car_locked(tid)
@@ -1049,13 +1107,23 @@ class ZoneCounter:
         new_label = self._label(vote)
         if new_label == old_label:
             return None
+        old_is_heavy = is_heavy_label(old_label) or old_label in self.truck_labels
+        new_is_heavy = is_heavy_label(new_label) or new_label in self.truck_labels
         # A counted car locked as mobil never becomes a truck/bus: box growth
         # near the bottom or mid-turn is perspective inflation, not a truck.
-        if (new_label in self.truck_labels and old_label == self._label(self.CAR_CLS)
+        if (new_is_heavy and old_label == self._label(self.CAR_CLS)
                 and self._car_locked(tid)):
             return None
-        if old_label in self.truck_labels and tid in self._truck_lock_latched:
+        if old_is_heavy and not new_is_heavy and tid in self._truck_lock_latched:
             return None
+        if old_is_heavy and new_is_heavy:
+            if tid in self._heavy_reattrib_flipped:
+                return None
+            streak = self._heavy_subclass_streak.get(tid)
+            min_flip = max(1, self.bus_truck_flip_frames)
+            if streak is None or streak[0] != vote or streak[1] < min_flip:
+                return None
+            self._heavy_reattrib_flipped.add(tid)
         if new_label == self._label(self.CAR_CLS):
             self._car_lock_latched.add(tid)
         self.total_by_class[old_label] = max(0, self.total_by_class[old_label] - 1)
@@ -1063,7 +1131,7 @@ class ZoneCounter:
         self.counted_id_class[zi][tid] = new_label
         meta = self._zone_meta_for(zi)
         zname = meta["name"]
-        db = self.counts_by_direction.setdefault(zname, {"motor": 0, "mobil": 0, "truk": 0})
+        db = self.counts_by_direction.setdefault(zname, {"motor": 0, "mobil": 0, "bus": 0, "truk": 0})
         old_dkey = _dir_bucket_key(old_label)
         new_dkey = _dir_bucket_key(new_label)
         if old_dkey in db:
@@ -1200,7 +1268,7 @@ class ZoneCounter:
                         self._age.get(tid, 0) < 2
                         or (math.hypot(vx, vy) < 1.0 and math.hypot(ovx, ovy) < 1.0)
                     )
-                    if old_lbl in self.truck_labels and iou < 0.50 and uncertain_vel:
+                    if (is_heavy_label(old_lbl) or old_lbl in self.truck_labels) and iou < 0.50 and uncertain_vel:
                         deferred = True
                         continue
                 return (zj, old_tid), False
@@ -1347,6 +1415,15 @@ class ZoneCounter:
         if old in self._truck_lock_latched:
             self._truck_lock_latched.add(new)
             self._car_lock_latched.discard(new)
+        if old in self._heavy_reattrib_flipped:
+            self._heavy_reattrib_flipped.add(new)
+        if old in self._heavy_subclass_streak:
+            s_cls, s_cnt = self._heavy_subclass_streak[old]
+            cur = self._heavy_subclass_streak.get(new)
+            if cur is None:
+                self._heavy_subclass_streak[new] = (s_cls, s_cnt)
+            elif cur[0] == s_cls:
+                self._heavy_subclass_streak[new] = (s_cls, max(cur[1], s_cnt))
         if old in self._truck_frames:
             self._truck_frames[new] = self._truck_frames.get(new, 0) + self._truck_frames[old]
         if old in self._consec_valid_truck:
@@ -1723,7 +1800,7 @@ class ZoneCounter:
         meta = self._zone_meta_for(zi)
         zname = meta["name"]
         dkey = _dir_bucket_key(label)
-        db = self.counts_by_direction.setdefault(zname, {"motor": 0, "mobil": 0, "truk": 0})
+        db = self.counts_by_direction.setdefault(zname, {"motor": 0, "mobil": 0, "bus": 0, "truk": 0})
         if dkey in db:
             db[dkey] += 1
         events.append({
@@ -1786,6 +1863,8 @@ class ZoneCounter:
                 self._peak_truck_area.pop(tid, None)
                 self._last_area.pop(tid, None)
                 self._last_truck_cls.pop(tid, None)
+                self._heavy_subclass_streak.pop(tid, None)
+                self._heavy_reattrib_flipped.discard(tid)
                 self._zone_still.pop(tid, None)
                 self._age.pop(tid, None)
                 self._missing.pop(tid, None)
@@ -1866,6 +1945,12 @@ class ZoneCounter:
         eff_heights = dets.data.get("effective_truck_min_height") if dets.data else None
         if eff_heights is None or len(eff_heights) != len(dets):
             eff_heights = None
+        eff_bus_areas = dets.data.get("effective_bus_min_area") if dets.data else None
+        if eff_bus_areas is None or len(eff_bus_areas) != len(dets):
+            eff_bus_areas = None
+        eff_bus_heights = dets.data.get("effective_bus_min_height") if dets.data else None
+        if eff_bus_heights is None or len(eff_bus_heights) != len(dets):
+            eff_bus_heights = None
 
         live_boxes: Dict[int, Tuple[float, float, float, float]] = {}
         det_geom = []
@@ -1945,21 +2030,53 @@ class ZoneCounter:
                 float(eff_heights[i]) if eff_heights is not None
                 else self._effective_truck_min_height(bottom_pt[1])
             )
-            if cls in self.TRUCK_CLS:
+            if is_heavy_cls(cls):
                 self._last_truck_cls[tid] = cls
+                prev_streak = self._heavy_subclass_streak.get(tid)
+                if prev_streak is not None and prev_streak[0] == cls:
+                    self._heavy_subclass_streak[tid] = (cls, prev_streak[1] + 1)
+                else:
+                    self._heavy_subclass_streak[tid] = (cls, 1)
                 self._truck_frames[tid] = self._truck_frames.get(tid, 0) + 1
                 self._peak_truck_area[tid] = max(self._peak_truck_area.get(tid, 0.0), area)
-                aspect_ok = aspect <= self.truck_promote_max_aspect
+                if cls == self.BUS_CLS:
+                    base_bus_area = (
+                        self.truck_min_area * DEFAULT_BUS_MIN_AREA_RATIO
+                        if self.bus_min_area is None else self.bus_min_area
+                    )
+                    ea = (
+                        float(eff_bus_areas[i]) if eff_bus_areas is not None
+                        else base_bus_area * self._perspective_scale(bottom_pt[1])
+                    )
+                    if eff_bus_heights is not None:
+                        eh = float(eff_bus_heights[i])
+                    else:
+                        bus_hr = (
+                            self.truck_min_height_ratio * DEFAULT_BUS_MIN_HEIGHT_RATIO_MULT
+                            if self.bus_min_height_ratio is None else self.bus_min_height_ratio
+                        )
+                        eh = (
+                            self._frame_height * bus_hr * self._linear_perspective_scale(bottom_pt[1])
+                            if bus_hr > 0.0 else 0.0
+                        )
+                    pa = base_bus_area * 1.25 if self.bus_promote_area is None else self.bus_promote_area
+                    max_aspect = self.bus_promote_max_aspect
+                else:
+                    ea = eff_area
+                    eh = eff_h
+                    pa = self.truck_promote_area
+                    max_aspect = self.truck_promote_max_aspect
+                aspect_ok = aspect <= max_aspect
                 is_persp = persp_trucks is not None and bool(persp_trucks[i])
-                height_ok = (eff_h <= 0.0 or h_box >= eff_h)
-                is_large = area >= self.truck_promote_area and height_ok
+                height_ok = (eh <= 0.0 or h_box >= eh)
+                is_large = area >= pa and height_ok
                 is_valid_truck = aspect_ok and (is_persp or is_large)
                 is_fast_truck = (
                     aspect_ok
-                    and (is_persp or (persp_trucks is None and eff_area > 0.0))
-                    and eff_area > 0.0
-                    and area >= 1.5 * eff_area
-                    and (eff_h <= 0.0 or h_box >= 1.2 * eff_h)
+                    and (is_persp or (persp_trucks is None and ea > 0.0))
+                    and ea > 0.0
+                    and area >= 1.5 * ea
+                    and (eh <= 0.0 or h_box >= 1.2 * eh)
                 )
                 self._consec_valid_truck[tid] = (
                     self._consec_valid_truck.get(tid, 0) + 1 if is_valid_truck else 0
@@ -1993,6 +2110,7 @@ class ZoneCounter:
             else:
                 self._consec_valid_truck[tid] = 0
                 self._consec_fast_truck[tid] = 0
+                self._heavy_subclass_streak.pop(tid, None)
             if tid not in self._truck_lock_latched and not (is_reclassified and cls == self.CAR_CLS) and (
                 (fc and fc[0] == self.CAR_CLS and self._age[tid] >= 2)
                 or (
@@ -2173,7 +2291,7 @@ class ZoneCounter:
             self.overtake_count = 0
             self.total_by_class.clear()
             self.counts_by_direction = {
-                m["name"]: {"motor": 0, "mobil": 0, "truk": 0}
+                m["name"]: {"motor": 0, "mobil": 0, "bus": 0, "truk": 0}
                 for m in self.zone_meta
             }
             self._counted_track_zone.clear()
@@ -2194,6 +2312,8 @@ class ZoneCounter:
             self._peak_truck_area.clear()
             self._last_area.clear()
             self._last_truck_cls.clear()
+            self._heavy_subclass_streak.clear()
+            self._heavy_reattrib_flipped.clear()
             self._zone_still.clear()
             self._age.clear()
             self._missing.clear()
@@ -2281,7 +2401,7 @@ class ZoneCounter:
             self.zones[zone_index] = new_zone
             if 0 <= idx < len(self.zone_meta):
                 self.zone_meta[idx] = {"id": zid, "name": zname, "direction": zdir, "color": zcolor}
-            self.counts_by_direction.setdefault(zname, {"motor": 0, "mobil": 0, "truk": 0})
+            self.counts_by_direction.setdefault(zname, {"motor": 0, "mobil": 0, "bus": 0, "truk": 0})
             if 0 <= idx < len(self._zone_allowed_directions):
                 self._zone_allowed_directions[idx] = ad
             if 0 <= idx < len(self._zone_flow_max_angle_deg):
@@ -2317,7 +2437,7 @@ class ZoneCounter:
             self._zone_allowed_directions = new_ads
             self._zone_flow_max_angle_deg = new_angs
             for meta in new_meta:
-                self.counts_by_direction.setdefault(meta["name"], {"motor": 0, "mobil": 0, "truk": 0})
+                self.counts_by_direction.setdefault(meta["name"], {"motor": 0, "mobil": 0, "bus": 0, "truk": 0})
             self._single_count_per_track = self._compute_single_count_per_track()
             self._refresh_zone_y_bounds()
             self._rebuild_zone_geometry_cache()

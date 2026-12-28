@@ -16,10 +16,10 @@ from src.core.detector import (
     resolve_half,
 )
 from src.core.zone_counter import ZoneCounter
-from src.ui.renderer import Renderer, resolve_diagnostics
+from src.ui.renderer import CLASS_INFO, Renderer, _HUD_DOT_COLORS_RGB, _hud_layout, resolve_diagnostics
 
 ZONE = np.array([[100, 400], [600, 400], [600, 700], [100, 700]], dtype=np.float32)
-LABELS = {2: "mobil", 3: "motor", 5: "truk/bus", 7: "truk/bus"}
+LABELS = {2: "mobil", 3: "motor", 5: "bus", 7: "truk"}
 
 
 @pytest.fixture(autouse=True)
@@ -531,6 +531,36 @@ def test_night_luma_hysteresis():
     assert state2.update(bright) is True
     state2.configure(mode="off")
     assert state2.update(dark) is False
+
+
+def test_renderer_four_class_colors_hud_and_badge():
+    """Verify exact canonical 4-class colors, 4-row HUD layout, and badge text."""
+    assert CLASS_INFO[2] == ("mobil", (0, 208, 255))
+    assert CLASS_INFO[3] == ("motor", (64, 230, 0))
+    assert CLASS_INFO[5] == ("bus", (235, 99, 37))
+    assert CLASS_INFO[7] == ("truk", (26, 26, 255))
+    assert _HUD_DOT_COLORS_RGB == (
+        ("motor", "Motor", (0, 230, 64)),
+        ("mobil", "Mobil", (255, 208, 0)),
+        ("bus", "Bus", (37, 99, 235)),
+        ("truk", "Truk", (255, 26, 26)),
+    )
+    layout = _hud_layout(216, 160)
+    last_row_y = layout["row_start_y"] + 3 * layout["row_gap"]
+    assert last_row_y < 148, layout
+
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    r = Renderer([sv.PolygonZone(polygon=np.array([[10, 10], [200, 10], [200, 200], [10, 200]], dtype=np.float32))])
+    xyxy = np.array([[50, 50, 150, 150], [220, 50, 320, 150]], dtype=np.float32)
+    snap = (
+        xyxy,
+        np.array([1, 2], dtype=np.int64),
+        np.array([5, 7], dtype=np.int32),
+        np.array([[100, 100], [270, 100]], dtype=np.int32),
+        np.array([0.9, 0.85], dtype=np.float32),
+    )
+    r.draw(frame, snap, {"motor": 3, "mobil": 2, "bus": 1, "truk": 4})
+    assert frame.sum() > 0
 
 
 def test_filter_night_glare_bloom_dropped_textured_vehicle_kept():
