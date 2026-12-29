@@ -21,7 +21,7 @@ use crate::state::{AppState, StopSignal, WorkerControlEvent};
 use crate::stats::{
     BucketCounts, ClassCounts, DailyStatsDoc, NodeStatsDoc, hour_wib, now_wib, slot_wib, today_wib,
 };
-use crate::streamer::{VideoStreamer, find_ffmpeg};
+use crate::streamer::{StreamOptions, VideoStreamer, find_ffmpeg};
 use crate::tracker::{CBIoUTracker, TrackerConfig};
 use crate::zone_counter::{ZoneCounter, ZoneCounterConfig};
 
@@ -272,9 +272,15 @@ impl BatchInferenceCoordinator {
                         }
                         break;
                     }
-                    if max_batch > 1 && guard.pending.len() < max_batch && !batch_window.is_zero() {
+                    let target_batch = st_tel
+                        .inner
+                        .telemetry
+                        .active_workers
+                        .load(Ordering::Relaxed)
+                        .clamp(1, max_batch);
+                    if target_batch > 1 && guard.pending.len() < target_batch && !batch_window.is_zero() {
                         let deadline = Instant::now() + batch_window;
-                        while guard.pending.len() < max_batch && !guard.closed {
+                        while guard.pending.len() < target_batch && !guard.closed {
                             let now = Instant::now();
                             if now >= deadline {
                                 break;
@@ -717,7 +723,13 @@ async fn run_node_worker(
     }
 
     let mut counter = ZoneCounter::new(&zones, zc_cfg);
-    let mut streamer = VideoStreamer::start(node_id.clone(), source, settings.stream.backoff_sec);
+    let stream_opts = StreamOptions {
+        backoff_sec: settings.stream.backoff_sec,
+        rtsp_timeout_sec: settings.stream.rtsp_timeout_sec,
+        rtsp_probesize: settings.stream.rtsp_probesize,
+        rtsp_analyzeduration_us: settings.stream.rtsp_analyzeduration_us,
+    };
+    let mut streamer = VideoStreamer::start_with_options(node_id.clone(), source, stream_opts);
 
     let start_wall = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -770,8 +782,11 @@ async fn run_node_worker(
     };
     let mut glare_dropped_total: u64 = 0;
     let mut last_captured_at: Option<Instant> = None;
+    let mut reconnecting_since: Option<Instant> = None;
     let mut freeze_grace_frames: u8 = 0;
     let gap_thresh_sec = settings.stream.gap_thresh_sec.max(0.1);
+    let reconnecting_grace =
+        Duration::from_secs_f64(settings.stream.reconnecting_grace_sec.clamp(0.0, 30.0));
 
     loop {
         if node_stop.is_cancelled() {
@@ -830,11 +845,23 @@ async fn run_node_worker(
         }
 
         let pkt = match streamer.take_latest() {
-            Some(p) => p,
+            Some(p) => {
+                reconnecting_since = None;
+                p
+            }
             None => {
                 if streamer.is_reconnecting() {
-                    state.mark_reconnecting(&node_id).await;
-                    state.observe_stream_status(&node_id, &node_name, "RECONNECTING").await;
+                    let since = reconnecting_since.get_or_insert_with(Instant::now);
+                    if should_mark_reconnecting(
+                        last_captured_at.is_some(),
+                        since.elapsed(),
+                        reconnecting_grace,
+                    ) {
+                        state.mark_reconnecting(&node_id).await;
+                        state.observe_stream_status(&node_id, &node_name, "RECONNECTING").await;
+                    }
+                } else {
+                    reconnecting_since = None;
                 }
                 tokio::select! {
                     _ = streamer.wait_for_frame() => continue,
@@ -922,8 +949,10 @@ async fn run_node_worker(
             dets = filtered;
         }
 
-        let gap_freeze = dt_sec > gap_thresh_sec;
-        if gap_freeze {
+        let eff_gap_thresh = effective_gap_threshold(gap_thresh_sec, fps_ema);
+        let gap_freeze = dt_sec > eff_gap_thresh;
+        let severe_stall = dt_sec >= (eff_gap_thresh * 1.8).max(0.8);
+        if gap_freeze && severe_stall {
             freeze_grace_frames = 1;
         }
         let is_freeze = gap_freeze || freeze_grace_frames > 0;
@@ -1153,9 +1182,43 @@ async fn run_node_worker(
     streamer.stop();
 }
 
+pub(crate) fn effective_gap_threshold(base_gap_thresh_sec: f64, fps_ema: f64) -> f64 {
+    let base = base_gap_thresh_sec.max(0.1);
+    if fps_ema > 0.5 {
+        let adaptive = (2.5 / fps_ema.clamp(2.5, 25.0)).min(1.2);
+        base.max(adaptive)
+    } else {
+        base
+    }
+}
+
+pub(crate) fn should_mark_reconnecting(
+    has_seen_frame: bool,
+    elapsed: Duration,
+    grace: Duration,
+) -> bool {
+    !has_seen_frame || elapsed >= grace
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_effective_gap_threshold() {
+        assert!((effective_gap_threshold(0.35, 25.0) - 0.35).abs() < 1e-6);
+        assert!((effective_gap_threshold(0.35, 5.0) - 0.50).abs() < 1e-6);
+        assert!((effective_gap_threshold(0.35, 2.5) - 1.0).abs() < 1e-6);
+        assert!((effective_gap_threshold(0.35, 0.0) - 0.35).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_should_mark_reconnecting() {
+        let grace = Duration::from_secs(4);
+        assert!(should_mark_reconnecting(false, Duration::from_millis(100), grace));
+        assert!(!should_mark_reconnecting(true, Duration::from_secs(2), grace));
+        assert!(should_mark_reconnecting(true, Duration::from_secs(4), grace));
+    }
 
     #[test]
     fn test_merge_direction_counts() {

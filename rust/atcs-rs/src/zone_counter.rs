@@ -2074,7 +2074,7 @@ impl ZoneCounter {
                 self.vel.insert(tid, (sdx / dt_f, sdy / dt_f));
                 if let Some(pt_t) = prev_seen_t {
                     let dt_t = now_sec - pt_t;
-                    if (0.015..=0.35).contains(&dt_t) {
+                    if (0.015..=0.65).contains(&dt_t) {
                         let ivx = sdx / dt_t;
                         let ivy = sdy / dt_t;
                         self.vel_sec

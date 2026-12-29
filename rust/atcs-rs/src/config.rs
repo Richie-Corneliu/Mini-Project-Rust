@@ -71,6 +71,14 @@ pub struct StreamConfig {
     pub queue_size: usize,
     #[serde(default = "default_gap_thresh")]
     pub gap_thresh_sec: f64,
+    #[serde(default = "default_rtsp_timeout_sec")]
+    pub rtsp_timeout_sec: f64,
+    #[serde(default = "default_rtsp_probesize")]
+    pub rtsp_probesize: u64,
+    #[serde(default = "default_rtsp_analyzeduration_us")]
+    pub rtsp_analyzeduration_us: u64,
+    #[serde(default = "default_reconnecting_grace_sec")]
+    pub reconnecting_grace_sec: f64,
 }
 
 impl Default for StreamConfig {
@@ -81,6 +89,10 @@ impl Default for StreamConfig {
             backoff_sec: 2.0,
             queue_size: 3,
             gap_thresh_sec: 0.5,
+            rtsp_timeout_sec: default_rtsp_timeout_sec(),
+            rtsp_probesize: default_rtsp_probesize(),
+            rtsp_analyzeduration_us: default_rtsp_analyzeduration_us(),
+            reconnecting_grace_sec: default_reconnecting_grace_sec(),
         }
     }
 }
@@ -294,6 +306,10 @@ fn is_true(v: &bool) -> bool { *v }
 fn default_backoff() -> f64 { 2.0 }
 fn default_queue_size() -> usize { 3 }
 fn default_gap_thresh() -> f64 { 0.5 }
+fn default_rtsp_timeout_sec() -> f64 { 15.0 }
+fn default_rtsp_probesize() -> u64 { 1_000_000 }
+fn default_rtsp_analyzeduration_us() -> u64 { 2_000_000 }
+fn default_reconnecting_grace_sec() -> f64 { 4.0 }
 fn default_conf() -> f32 { 0.2 }
 fn default_model() -> String { "rtdetr-l.onnx".to_string() }
 fn default_device() -> String { "cuda:0".to_string() }
@@ -1311,6 +1327,10 @@ ui:
   show_diagnostics: true
 "#;
         let s: Settings = serde_yaml_ng::from_str(yaml).unwrap();
+        assert!((s.stream.rtsp_timeout_sec - 15.0).abs() < 1e-6);
+        assert_eq!(s.stream.rtsp_probesize, 1_000_000);
+        assert_eq!(s.stream.rtsp_analyzeduration_us, 2_000_000);
+        assert!((s.stream.reconnecting_grace_sec - 4.0).abs() < 1e-6);
         assert_eq!(s.detector.tracker_config.lost_track_buffer, 75);
         assert_eq!(s.detector.tracker_config.minimum_consecutive_frames, 2);
         assert_eq!(s.detector.night_mode, "auto");
@@ -1338,6 +1358,10 @@ ui:
         let root = detect_project_root(None);
         let s = load_settings(&root.join("config").join("settings.yaml")).unwrap();
         assert!((s.stream.gap_thresh_sec - 0.35).abs() < 1e-6);
+        assert!((s.stream.rtsp_timeout_sec - 15.0).abs() < 1e-6);
+        assert_eq!(s.stream.rtsp_probesize, 1_000_000);
+        assert_eq!(s.stream.rtsp_analyzeduration_us, 2_000_000);
+        assert!((s.stream.reconnecting_grace_sec - 4.0).abs() < 1e-6);
         assert!((s.detector.tracker_config.minimum_iou_threshold_second_assoc - 0.40).abs() < 1e-6);
         assert_eq!(s.counter.overtake_max_dist_px, Some(120.0));
         assert_eq!(s.counter.overtake_min_frames, 4);
