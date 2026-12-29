@@ -18,46 +18,30 @@ nodes:
     direction: up
     id: zone_1
     name: museum BRI
-    points:
-    - - 353
-      - 467
-    - - 446
-      - 232
-    - - 588
-      - 229
-    - - 606
-      - 450
     polygon:
-    - - 353
-      - 467
-    - - 446
+    - - 432
+      - 440
+    - - 532
       - 232
-    - - 588
-      - 229
-    - - 606
+    - - 635
+      - 235
+    - - 629
       - 450
+    - - 644
+      - 448
   - color: '#38bdf8'
     direction: down
     id: zone_2
     name: Bundaran Stasiun
-    points:
-    - - 598
-      - 232
-    - - 771
-      - 231
-    - - 868
-      - 444
-    - - 615
-      - 451
     polygon:
-    - - 598
-      - 232
+    - - 644
+      - 235
     - - 771
       - 231
     - - 868
       - 444
-    - - 615
-      - 451
+    - - 654
+      - 449
 - id: node_03
   nama: Simpang Kebon Dalem Timur
   lat: -7.423112
@@ -176,31 +160,31 @@ nodes:
     id: zone_1
     name: Arah Bumiayu
     polygon:
-    - - 45
-      - 650
-    - - 45
-      - 555
-    - - 335
-      - 415
-    - - 690
-      - 275
-    - - 840
-      - 322
-    - - 350
-      - 650
+    - - 0
+      - 720
+    - - 0
+      - 500
+    - - 322
+      - 376
+    - - 853
+      - 167
+    - - 996
+      - 208
+    - - 255
+      - 720
   - color: '#38bdf8'
     direction: down-left
     id: zone_2
     name: Arah Ajibarang
     polygon:
-    - - 290
-      - 714
-    - - 876
-      - 322
-    - - 972
-      - 322
-    - - 1119
-      - 388
+    - - 282
+      - 720
+    - - 953
+      - 247
+    - - 1134
+      - 279
+    - - 1015
+      - 477
     - - 944
       - 720
 - id: node_07
@@ -214,61 +198,68 @@ nodes:
   scale_near: 2.35
   truck_min_height_ratio: 0.14
   motion_mode: stop_and_go
-  enabled: false
   zones:
   - color: '#eab308'
     direction: up-right
     id: zone_1
     name: Arah Bumiayu
-    points:
-    - - 3
-      - 571
-    - - 3
-      - 466
-    - - 195
-      - 347
-    - - 392
-      - 238
-    - - 476
-      - 254
-    - - 150
-      - 571
     polygon:
-    - - 3
-      - 571
-    - - 3
-      - 466
-    - - 195
-      - 347
-    - - 392
-      - 238
-    - - 476
-      - 254
-    - - 150
-      - 571
+    - - 0
+      - 480
+    - - 0
+      - 350
+    - - 399
+      - 139
+    - - 474
+      - 161
+    - - 114
+      - 480
   - color: '#f97316'
     direction: down-left
     id: zone_2
     name: Arah Ajibarang
-    points:
-    - - 160
-      - 571
-    - - 482
-      - 258
-    - - 535
-      - 258
-    - - 574
-      - 306
-    - - 474
-      - 573
     polygon:
-    - - 160
-      - 571
-    - - 482
-      - 258
-    - - 535
-      - 258
-    - - 574
-      - 306
-    - - 474
-      - 573
+    - - 121
+      - 480
+    - - 444
+      - 198
+    - - 546
+      - 217
+    - - 442
+      - 474
+- id: node_08
+  nama: Karangjambu
+  lat: -7.407715
+  lng: 109.231093
+  source: rtsp://{user}:{pass}@10.26.110.146/h264/ch1/main/av_stream/
+  truck_min_area: 14000.0
+  scale_far: 0.45
+  scale_near: 1.85
+  enabled: false
+  zones:
+  - color: '#eab308'
+    direction: down
+    id: zone_1
+    name: utara
+    polygon:
+    - - 489
+      - 228
+    - - 727
+      - 193
+    - - 896
+      - 719
+    - - 371
+      - 720
+  - color: '#a855f7'
+    direction: up
+    id: zone_2
+    name: selatan
+    polygon:
+    - - 61
+      - 719
+    - - 324
+      - 225
+    - - 475
+      - 234
+    - - 358
+      - 705

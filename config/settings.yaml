@@ -5,6 +5,10 @@ stream:
   backoff_sec: 2.0
   queue_size: 3
   gap_thresh_sec: 0.35
+  rtsp_timeout_sec: 15.0
+  rtsp_probesize: 1000000
+  rtsp_analyzeduration_us: 2000000
+  reconnecting_grace_sec: 4.0
 zones:
 - name: underpass
   polygon:
