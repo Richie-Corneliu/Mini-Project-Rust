@@ -48,6 +48,8 @@ struct Tracklet {
     last_cy: f32,
     w: f32,
     h: f32,
+    last_w: f32,
+    last_h: f32,
     vx: f32,
     vy: f32,
     vw: f32,
@@ -75,6 +77,8 @@ impl Tracklet {
             last_cy: cy,
             w,
             h,
+            last_w: w,
+            last_h: h,
             vx: 0.0,
             vy: 0.0,
             vw: 0.0,
@@ -128,8 +132,15 @@ impl Tracklet {
             let beta = 0.5f32;
             self.vx = alpha * self.vx + beta * dvx;
             self.vy = alpha * self.vy + beta * dvy;
-            self.vw = alpha * self.vw + beta * dvw;
-            self.vh = alpha * self.vh + beta * dvh;
+            let size_beta = if det.confidence < 0.45 {
+                0.15f32
+            } else {
+                0.25f32
+            };
+            let max_vw = 0.08 * nw;
+            let max_vh = 0.08 * nh;
+            self.vw = ((1.0 - size_beta) * self.vw + size_beta * dvw).clamp(-max_vw, max_vw);
+            self.vh = ((1.0 - size_beta) * self.vh + size_beta * dvh).clamp(-max_vh, max_vh);
         }
 
         self.cx = ncx;
@@ -138,6 +149,8 @@ impl Tracklet {
         self.last_cy = ncy;
         self.w = nw;
         self.h = nh;
+        self.last_w = nw;
+        self.last_h = nh;
         self.area = nw * nh;
         self.is_motor = det.class_id == MOTOR_CLS || det.demoted_car;
         self.occluded_by_large = false;
@@ -152,6 +165,15 @@ impl Tracklet {
             self.cy - self.h * 0.5,
             self.cx + self.w * 0.5,
             self.cy + self.h * 0.5,
+        ]
+    }
+
+    fn last_xyxy(&self) -> [f32; 4] {
+        [
+            self.last_cx - self.last_w * 0.5,
+            self.last_cy - self.last_h * 0.5,
+            self.last_cx + self.last_w * 0.5,
+            self.last_cy + self.last_h * 0.5,
         ]
     }
 }
@@ -335,7 +357,8 @@ impl CBIoUTracker {
             let mdx = dcx - trk.last_cx;
             let mdy = dcy - trk.last_cy;
             let mlen = mdx.hypot(mdy);
-            if mlen >= 10.0 {
+            let min_rev_dist = 10.0f32.max(0.28 * trk.w.max(trk.h));
+            if mlen >= min_rev_dist {
                 let cos_a = (trk.vx * mdx + trk.vy * mdy) / (speed * mlen);
                 if cos_a < -0.35 {
                     return false;
@@ -454,7 +477,7 @@ impl CBIoUTracker {
         let tier15_pool: Vec<usize> = unmatched_pool1
             .iter()
             .map(|&r| confirmed_pool[r])
-            .filter(|&ti| self.tracks[ti].time_since_update <= 3)
+            .filter(|&ti| self.tracks[ti].time_since_update <= 6)
             .collect();
         let tier15_high: Vec<usize> = unmatched_high1.iter().map(|&c| high_indices[c]).collect();
         let mut matched_pool_tis = Vec::new();
@@ -544,18 +567,73 @@ impl CBIoUTracker {
             }
         }
 
-        // Step 2: Low-conf dets vs remaining active tracks (extended TTL/buffer if occluded by truck/bus)
-        let remaining_active: Vec<usize> = remaining_pool1
+        // Step 2: Remaining active tracks (extended TTL/buffer if occluded by truck/bus)
+        let mut remaining_active: Vec<usize> = remaining_pool1
             .into_iter()
             .filter(|&ti| {
                 let ttl = if self.tracks[ti].occluded_by_large {
                     15
                 } else {
-                    5
+                    8
                 };
                 self.tracks[ti].time_since_update <= ttl
             })
             .collect();
+
+        // Step 2a: Unweighted buffered-IoU recovery for remaining high-conf dets
+        // (avoids losing tracks when confidence drops to 0.50-0.65 or box wobbles slightly).
+        let mut remaining_high1 = remaining_high1;
+        if !remaining_active.is_empty() && !remaining_high1.is_empty() {
+            let mut scores2a = vec![vec![0.0f32; remaining_high1.len()]; remaining_active.len()];
+            for (r, &ti) in remaining_active.iter().enumerate() {
+                let trk = &self.tracks[ti];
+                let tbox = trk.predicted_xyxy();
+                let lbox = trk.last_xyxy();
+                let use_last = trk.time_since_update <= 4 && trk.vx.hypot(trk.vy) < 12.0;
+                let buf_ratio = if trk.occluded_by_large {
+                    0.65
+                } else {
+                    self.cfg.buffer_ratio_second
+                };
+                for (c, &di) in remaining_high1.iter().enumerate() {
+                    if !Self::is_compatible_match(trk, &dets[di]) {
+                        continue;
+                    }
+                    let mut biou = buffered_iou(tbox, dets[di].xyxy, buf_ratio);
+                    if use_last {
+                        biou = biou.max(buffered_iou(lbox, dets[di].xyxy, buf_ratio));
+                    }
+                    if trk.time_since_update <= 2 {
+                        let dbox = dets[di].xyxy;
+                        let dw = (dbox[2] - dbox[0]).max(1.0);
+                        let dh = (dbox[3] - dbox[1]).max(1.0);
+                        let area_ratio = (dw * dh) / trk.area.max(1.0);
+                        if (0.30..=3.33).contains(&area_ratio) {
+                            let ioa_min = box_ioa(lbox, dbox).max(box_ioa(dbox, lbox));
+                            if ioa_min >= 0.68 {
+                                biou = biou.max(ioa_min * 0.80);
+                            }
+                        }
+                    }
+                    scores2a[r][c] = biou;
+                }
+            }
+            let (matched2a, unm_act2a, unm_hi2a) =
+                linear_sum_assignment_max_score(&scores2a, self.cfg.minimum_iou_threshold_second_assoc);
+            for (r, c) in matched2a {
+                let ti = remaining_active[r];
+                let di = remaining_high1[c];
+                self.tracks[ti].update(&dets[di], raw_dt_ratio);
+                out.push(TrackedDetection {
+                    det: dets[di].clone(),
+                    tracker_id: self.tracks[ti].tracker_id,
+                });
+            }
+            remaining_active = unm_act2a.into_iter().map(|r| remaining_active[r]).collect();
+            remaining_high1 = unm_hi2a.into_iter().map(|c| remaining_high1[c]).collect();
+        }
+
+        // Step 2b: Low-conf dets vs remaining active tracks
 
         let (matched2, _, unmatched_low2) = if remaining_active.is_empty() || low_indices.is_empty() {
             (
@@ -956,5 +1034,70 @@ mod tests {
         let r3 = tracker.update_with_dt(&[Detection::new([320.0, 330.0, 370.0, 385.0], 0.85, MOTOR_CLS)], 0.80);
         assert_eq!(r3.len(), 1);
         assert_eq!(r3[0].tracker_id, mid);
+    }
+
+    #[test]
+    fn test_large_truck_box_wobble_keeps_id() {
+        use crate::detector::TRUCK_CLS;
+        let mut tracker = CBIoUTracker::new(TrackerConfig::default());
+        let mut tid = -1;
+        for f in 0..3 {
+            let x = 100.0 + (f as f32) * 12.0;
+            let y = 200.0 - (f as f32) * 8.0;
+            let r = tracker.update(&[Detection::new([x, y, x + 250.0, y + 230.0], 0.85, TRUCK_CLS)]);
+            tid = r[0].tracker_id;
+        }
+        // Frame 4: 20px backward box-edge wobble on a 250x230 truck must not break ID.
+        let r4 = tracker.update(&[Detection::new([104.0, 198.0, 354.0, 428.0], 0.80, TRUCK_CLS)]);
+        assert_eq!(r4.len(), 1);
+        assert_eq!(r4[0].tracker_id, tid);
+    }
+
+    #[test]
+    fn test_high_conf_recovers_after_5_frame_smear_gap() {
+        let mut tracker = CBIoUTracker::new(TrackerConfig::default());
+        let r1 = tracker.update(&[Detection::new([200.0, 200.0, 245.0, 260.0], 0.85, MOTOR_CLS)]);
+        let tid = r1[0].tracker_id;
+        let r2 = tracker.update(&[Detection::new([204.0, 206.0, 249.0, 266.0], 0.82, MOTOR_CLS)]);
+        assert_eq!(r2[0].tracker_id, tid);
+        for _ in 0..5 {
+            assert!(tracker.update(&[]).is_empty());
+        }
+        let r_rec = tracker.update(&[Detection::new([224.0, 236.0, 269.0, 296.0], 0.60, MOTOR_CLS)]);
+        assert_eq!(r_rec.len(), 1);
+        assert_eq!(r_rec[0].tracker_id, tid);
+    }
+
+    #[test]
+    fn test_stationary_car_survives_low_conf_width_spike() {
+        let mut tracker = CBIoUTracker::new(TrackerConfig::default());
+        let mut tid = -1;
+        for _ in 0..4 {
+            let r = tracker.update(&[Detection::new([500.0, 160.0, 565.0, 258.0], 0.75, CAR_CLS)]);
+            tid = r[0].tracker_id;
+        }
+        // Single noisy low-conf wide frame (like parked MPV #425 on 640x480 sub-stream).
+        let r_noisy = tracker.update(&[Detection::new([455.0, 160.0, 566.0, 259.0], 0.32, CAR_CLS)]);
+        assert_eq!(r_noisy[0].tracker_id, tid);
+        // Normal frame returns immediately -> must retain same ID.
+        let r_back = tracker.update(&[Detection::new([500.0, 161.0, 566.0, 257.0], 0.63, CAR_CLS)]);
+        assert_eq!(r_back.len(), 1);
+        assert_eq!(r_back[0].tracker_id, tid);
+    }
+
+    #[test]
+    fn test_single_frame_canopy_blink_keeps_car_id() {
+        let mut tracker = CBIoUTracker::new(TrackerConfig::default());
+        let r1 = tracker.update(&[Detection::new([200.0, 128.0, 318.0, 289.0], 0.88, CAR_CLS)]);
+        let tid = r1[0].tracker_id;
+        let r2 = tracker.update(&[Detection::new([195.0, 139.0, 313.0, 300.0], 0.85, CAR_CLS)]);
+        assert_eq!(r2[0].tracker_id, tid);
+        // Single-frame canopy smear shrinks box from 118x161 down to 92x110 while moving down-left.
+        let r_blink = tracker.update(&[Detection::new([204.0, 201.0, 296.0, 311.0], 0.60, CAR_CLS)]);
+        assert_eq!(r_blink[0].tracker_id, tid);
+        // Full box snaps back to 135x170 on the very next frame.
+        let r_back = tracker.update(&[Detection::new([182.0, 155.0, 317.0, 325.0], 0.58, CAR_CLS)]);
+        assert_eq!(r_back.len(), 1);
+        assert_eq!(r_back[0].tracker_id, tid);
     }
 }

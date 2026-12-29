@@ -451,6 +451,8 @@ pub struct RawNode {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub motion_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_track_frames: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_overtake_cross_zone: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overtake_max_dist_px: Option<f64>,
@@ -1102,6 +1104,7 @@ pub fn create_node_entry(
         truck_min_height_ratio: opt_pos_float(obj.get("truck_min_height_ratio"), None),
         allowed_directions,
         motion_mode: None,
+        min_track_frames: None,
         allow_overtake_cross_zone: None,
         overtake_max_dist_px: None,
         enabled: obj.get("enabled").and_then(Value::as_bool).unwrap_or(true),
@@ -1416,8 +1419,22 @@ ui:
         let nodes = load_nodes(&root.join("config").join("nodes.yaml")).unwrap();
         let n06 = nodes.iter().find(|n| n.id == "node_06").unwrap();
         assert_eq!(n06.scale_far, Some(0.22));
+        assert_eq!(n06.scale_near, Some(2.35));
+        assert_eq!(n06.truck_min_area, Some(82000.0));
+        assert_eq!(n06.car_min_area, Some(18000.0));
         assert_eq!(n06.bus_min_area, Some(90000.0));
+        assert_eq!(n06.truck_min_height_ratio, Some(0.14));
         assert_eq!(n06.bus_min_height_ratio, Some(0.14));
+        assert_eq!(n06.min_track_frames, None);
+        let n07 = nodes.iter().find(|n| n.id == "node_07").unwrap();
+        assert_eq!(n07.scale_far, Some(0.22));
+        assert_eq!(n07.scale_near, Some(2.35));
+        assert_eq!(n07.truck_min_area, Some(26000.0));
+        assert_eq!(n07.car_min_area, Some(6000.0));
+        assert_eq!(n07.bus_min_area, Some(28500.0));
+        assert_eq!(n07.truck_min_height_ratio, Some(0.14));
+        assert_eq!(n07.bus_min_height_ratio, Some(0.14));
+        assert_eq!(n07.min_track_frames, Some(14));
         let n02 = nodes.iter().find(|n| n.id == "node_02").unwrap();
         assert_eq!(n02.scale_far, Some(0.3));
         assert_eq!(n02.scale_near, Some(2.1));
@@ -1456,11 +1473,14 @@ bus_min_height_ratio: 0.09
         assert!(!nodes.is_empty());
         let n02 = nodes.iter().find(|n| n.id == "node_02").unwrap();
         let n06 = nodes.iter().find(|n| n.id == "node_06").unwrap();
+        let n07 = nodes.iter().find(|n| n.id == "node_07").unwrap();
         assert_eq!(n02.bus_min_area, Some(16000.0));
         assert_eq!(n06.bus_min_area, Some(90000.0));
+        assert_eq!(n07.bus_min_area, Some(28500.0));
+        assert_eq!(n07.bus_min_height_ratio, Some(0.14));
         assert!(nodes
             .iter()
-            .filter(|n| n.id != "node_02" && n.id != "node_06")
+            .filter(|n| n.id != "node_02" && n.id != "node_06" && n.id != "node_07")
             .all(|n| n.bus_min_area.is_none()));
     }
 

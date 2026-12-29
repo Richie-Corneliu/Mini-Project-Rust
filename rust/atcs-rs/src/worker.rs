@@ -738,7 +738,9 @@ async fn run_node_worker(
     zc_cfg.still_min_conf = settings.counter.still_min_conf;
     zc_cfg.ghost_ttl_frames = settings.counter.ghost_ttl_frames;
     zc_cfg.ghost_radius_px = settings.counter.ghost_radius_px;
-    zc_cfg.min_track_frames = settings.counter.min_track_frames;
+    zc_cfg.min_track_frames = node
+        .min_track_frames
+        .unwrap_or(settings.counter.min_track_frames);
     zc_cfg.motion_mode = node
         .motion_mode
         .clone()

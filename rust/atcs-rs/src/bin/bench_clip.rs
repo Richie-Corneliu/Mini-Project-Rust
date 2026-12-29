@@ -127,7 +127,9 @@ fn main() -> Result<()> {
         still_min_conf: settings.counter.still_min_conf,
         ghost_ttl_frames: settings.counter.ghost_ttl_frames,
         ghost_radius_px: settings.counter.ghost_radius_px,
-        min_track_frames: settings.counter.min_track_frames,
+        min_track_frames: node
+            .min_track_frames
+            .unwrap_or(settings.counter.min_track_frames),
         motion_mode: node
             .motion_mode
             .clone()
